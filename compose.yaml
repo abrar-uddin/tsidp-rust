@@ -41,7 +41,7 @@ services:
     restart: unless-stopped
 
   tsidp:
-    image: ghcr.io/abrar-uddin/tsidp-rust:0.1.0
+    image: ghcr.io/abrar-uddin/tsidp-rust:0.2.0
     build: .
     container_name: tsidp
     network_mode: service:netns

@@ -7,6 +7,8 @@ the body of its GitHub Release.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
 ### Security
 - **Identity forgery through the tailnet listener (also in 0.1.0).** A sidecar in userspace mode sends tailnet connections for the node to `127.0.0.1`. A tailnet peer with policy access to port 8443 could connect to tsidp directly and select its identity with `X-Forwarded-For`. The tailnet listener now uses `127.0.0.2:8443`. tsidp refuses to work on `127.0.0.1`, `::1` or a wildcard address unless tailscaled reports kernel mode. The Kubernetes manifests use the pod IP for the admin and cluster listeners. See "Upgrade from 0.1.0" in the README.
 - Refresh tokens: a replayed refresh token revokes all tokens of the same login. Before, a request in progress could store a new token after the revocation.
@@ -68,5 +70,6 @@ First release of the Rust port of [tailscale/tsidp](https://github.com/tailscale
 - Verified on k3s with Headlamp and kube-apiserver
   (`docs/field-report-2026-10-14-k3s-headlamp.md`).
 
-[Unreleased]: https://github.com/abrar-uddin/tsidp-rust/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/abrar-uddin/tsidp-rust/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/abrar-uddin/tsidp-rust/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abrar-uddin/tsidp-rust/releases/tag/v0.1.0

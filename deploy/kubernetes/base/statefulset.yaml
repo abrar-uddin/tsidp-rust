@@ -110,7 +110,7 @@ spec:
 
         - name: tsidp
           # Public package; releases publish X.Y.Z, X.Y and latest.
-          image: ghcr.io/abrar-uddin/tsidp-rust:0.1.0
+          image: ghcr.io/abrar-uddin/tsidp-rust:0.2.0
           args: []
           env:
             - name: TSIDP_TAILSCALE_SOCKET

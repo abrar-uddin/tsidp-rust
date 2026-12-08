@@ -75,7 +75,7 @@ Add the grant below to the tailnet policy. Then open
 ## Quick start (Kubernetes)
 
 ```sh
-kubectl apply -k deploy/kubernetes/base       # image: ghcr.io/abrar-uddin/tsidp-rust:0.1.0
+kubectl apply -k deploy/kubernetes/base       # image: ghcr.io/abrar-uddin/tsidp-rust:0.2.0
 kubectl -n tsidp create secret generic tsidp-authkey --from-literal=TS_AUTHKEY=tskey-auth-...
 ```
 

@@ -1,6 +1,6 @@
 [package]
 name = "tsidp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Tailscale OIDC identity provider, Rust edition, built for Kubernetes sidecar deployments"
 license = "BSD-3-Clause"
