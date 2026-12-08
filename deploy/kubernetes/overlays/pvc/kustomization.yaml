@@ -8,22 +8,30 @@ namespace: tsidp
 resources:
   - ../../base
 patches:
+  # A merge by name, not by position, so a new variable in the base does not
+  # move the target.
   - target:
       kind: StatefulSet
       name: tsidp
     patch: |
-      - op: replace
-        path: /spec/template/spec/containers/1/env/5
-        value: { name: TSIDP_STATE_BACKEND, value: file }
-      - op: add
-        path: /spec/template/spec/containers/1/env/-
-        value: { name: TSIDP_STATE_DIR, value: /data }
-      - op: add
-        path: /spec/template/spec/containers/1/volumeMounts/-
-        value: { name: data, mountPath: /data }
-      - op: add
-        path: /spec/volumeClaimTemplates
-        value:
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: tsidp
+      spec:
+        template:
+          spec:
+            containers:
+              - name: tsidp
+                env:
+                  - name: TSIDP_STATE_BACKEND
+                    value: file
+                  - name: TSIDP_STATE_DIR
+                    value: /data
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+        volumeClaimTemplates:
           - metadata:
               name: data
             spec:

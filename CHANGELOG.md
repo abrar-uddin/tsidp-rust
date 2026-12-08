@@ -20,6 +20,7 @@ the body of its GitHub Release.
 - `/token`: a `resource` parameter can not add a resource to a grant.
 - Limits on pending codes, live access tokens (total and for each user), dynamically registered clients, redirect URIs and client names.
 - The serve configuration is written only with `If-Match`.
+- Dependencies are updated for new advisories (`serde_json`, `rustls-webpki`, and `jsonwebtoken` 12, which removes `crypto-bigint` 0.5 and `curve25519-dalek` 4).
 - The final image base is pinned by digest. Dependabot updates cargo, docker and GitHub Actions.
 
 ### Changed
