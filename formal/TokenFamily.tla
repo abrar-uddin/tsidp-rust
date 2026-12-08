@@ -20,14 +20,16 @@ CONSTANTS
     Families,      \* logins: AuthRequest.family, set once in authorize.rs
     Requests,      \* concurrent /token requests, each runs once
     EnableSts,     \* TRUE when started with --enable-sts (token exchange)
-    GuardIssue     \* FALSE is the code today.  TRUE is a PROPOSED fix that is
-                   \* not in the code: the store remembers revoked families and
-                   \* refuses to store a new token for one.
+    Mutant         \* FALSE is the code today.  TRUE removes the family check in
+                   \* tokens.rs issue (families.get_mut(...).ok_or(Revoked)), so
+                   \* tokens are stored for a family a replay already revoked,
+                   \* as the code before 903fa28 did.
 
 VARIABLES
     refresh,       \* Inner.refresh: live refresh tokens
     access,        \* Inner.access: live access tokens
     used,          \* Inner.used_refresh: redeemed refresh tokens, kept to tell a replay
+    families,      \* Inner.families: logins whose record is still in the store
     pc,            \* where each request is in its handler
     held,          \* the family a request carries between store calls (its AuthRequest)
     nextId,        \* stands for random_hex: every new token is distinct
@@ -35,7 +37,7 @@ VARIABLES
     detected,      \* history: families for which a replay was detected
     redeemed       \* history: how many times each refresh token was accepted
 
-vars == <<refresh, access, used, pc, held, nextId, issuedRefresh, detected, redeemed>>
+vars == <<refresh, access, used, families, pc, held, nextId, issuedRefresh, detected, redeemed>>
 
 \* A token is <<family, serial>>.  The store finds the family through the
 \* AuthRequest stored under the token string.
@@ -50,16 +52,19 @@ TypeOK ==
     /\ refresh \subseteq Tokens
     /\ access \subseteq Tokens
     /\ used \subseteq Tokens
-    /\ pc \in [Requests -> {"idle", "took", "putAccess", "exchanging", "done"}]
+    /\ families \subseteq Families
+    /\ pc \in [Requests -> {"idle", "took", "exchanging", "done"}]
     /\ held \in [Requests -> Families \cup {NoFamily}]
     /\ nextId \in 1..(MaxId + 1)
     /\ issuedRefresh \subseteq Tokens
     /\ detected \subseteq Families
     /\ redeemed \in [Tokens -> Nat]
 
-\* Start right after one completed login per family: issue_tokens has stored
-\* one access token and one refresh token (token.rs issue_tokens).
+\* Start right after one completed login per family: put_code stored the
+\* family record, and issue_tokens has stored one access token and one
+\* refresh token (tokens.rs put_code, token.rs issue_tokens).
 Init ==
+    /\ families = Families
     /\ refresh = {<<f, 0>> : f \in Families}
     /\ access = {<<f, 1>> : f \in Families}
     /\ used = {}
@@ -85,17 +90,18 @@ RedeemRefresh(r, t) ==
     /\ pc' = [pc EXCEPT ![r] = "took"]
     /\ held' = [held EXCEPT ![r] = Fam(t)]
     /\ redeemed' = [redeemed EXCEPT ![t] = @ + 1]
-    /\ UNCHANGED <<access, nextId, issuedRefresh, detected>>
+    /\ UNCHANGED <<access, families, nextId, issuedRefresh, detected>>
 
 \* tokens.rs take_refresh, the None arm with a tombstone: a replay.  The
-\* tombstone is removed and revoke_family_locked drops the family, all under
-\* the same lock.  The request ends with invalid_grant.
+\* tombstone is removed and revoke_family_locked drops the family record
+\* and every token of the family, all under the same lock.  The request ends with invalid_grant.
 ReplayDetected(r, t) ==
     /\ pc[r] = "idle"
     /\ t \in issuedRefresh
     /\ t \notin refresh
     /\ t \in used
     /\ used' = used \ {t}
+    /\ families' = families \ {Fam(t)}
     /\ refresh' = {x \in refresh : Fam(x) # Fam(t)}
     /\ access' = {x \in access : Fam(x) # Fam(t)}
     /\ detected' = detected \cup {Fam(t)}
@@ -109,7 +115,7 @@ RejectUnknown(r, t) ==
     /\ t \notin refresh
     /\ t \notin used
     /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<refresh, access, used, held, nextId, issuedRefresh, detected, redeemed>>
+    /\ UNCHANGED <<refresh, access, used, families, held, nextId, issuedRefresh, detected, redeemed>>
 
 \* token.rs refresh_token_grant between take_refresh and issue_tokens: the
 \* client secret is wrong, the user is gone from the tailnet, or the scope or
@@ -117,31 +123,26 @@ RejectUnknown(r, t) ==
 RefreshRefused(r) ==
     /\ pc[r] = "took"
     /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<refresh, access, used, held, nextId, issuedRefresh, detected, redeemed>>
+    /\ UNCHANGED <<refresh, access, used, families, held, nextId, issuedRefresh, detected, redeemed>>
 
-\* The proposed guard.  With GuardIssue = FALSE it is always true: the code
-\* stores the token whatever happened to the family meanwhile.
-MayStore(f) == ~GuardIssue \/ f \notin detected
+\* tokens.rs issue: under one lock, look up the family record and store the
+\* tokens.  The record is gone after a replay, so the call fails with
+\* Revoked and nothing is stored.  Mutant = TRUE skips that lookup.
+MayIssue(f) == Mutant \/ f \in families
 
-\* token.rs issue_tokens: state.tokens.put_access(...)
-StoreAccess(r) ==
+\* token.rs issue_tokens: state.tokens.issue((access, ar), Some((refresh, rt))).
+\* On Ok the response hands both tokens to the caller.  On Err(Revoked) the
+\* request ends with invalid_grant.
+IssueRefresh(r) ==
     /\ pc[r] = "took"
-    /\ access' = IF MayStore(held[r]) THEN access \cup {<<held[r], nextId>>} ELSE access
-    /\ nextId' = nextId + 1
-    /\ pc' = [pc EXCEPT ![r] = "putAccess"]
-    /\ UNCHANGED <<refresh, used, held, issuedRefresh, detected, redeemed>>
-
-\* token.rs issue_tokens: state.tokens.put_refresh(...), then the response
-\* hands both tokens to the caller.
-StoreRefresh(r) ==
-    /\ pc[r] = "putAccess"
-    /\ IF MayStore(held[r])
-          THEN /\ refresh' = refresh \cup {<<held[r], nextId>>}
-               /\ issuedRefresh' = issuedRefresh \cup {<<held[r], nextId>>}
-          ELSE UNCHANGED <<refresh, issuedRefresh>>
-    /\ nextId' = nextId + 1
+    /\ IF MayIssue(held[r])
+          THEN /\ access' = access \cup {<<held[r], nextId>>}
+               /\ refresh' = refresh \cup {<<held[r], nextId + 1>>}
+               /\ issuedRefresh' = issuedRefresh \cup {<<held[r], nextId + 1>>}
+               /\ nextId' = nextId + 2
+          ELSE UNCHANGED <<access, refresh, issuedRefresh, nextId>>
     /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<access, used, held, detected, redeemed>>
+    /\ UNCHANGED <<used, families, held, detected, redeemed>>
 
 (***************************************************************************)
 (* token exchange grant: token.rs token_exchange (needs --enable-sts)      *)
@@ -155,22 +156,25 @@ ExchangeRead(r, a) ==
     /\ a \in access
     /\ pc' = [pc EXCEPT ![r] = "exchanging"]
     /\ held' = [held EXCEPT ![r] = Fam(a)]
-    /\ UNCHANGED <<refresh, access, used, nextId, issuedRefresh, detected, redeemed>>
+    /\ UNCHANGED <<refresh, access, used, families, nextId, issuedRefresh, detected, redeemed>>
 
-\* token.rs token_exchange between get_access and put_access: refused.
+\* token.rs token_exchange between get_access and issue: refused.
 ExchangeRefused(r) ==
     /\ pc[r] = "exchanging"
     /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<refresh, access, used, held, nextId, issuedRefresh, detected, redeemed>>
+    /\ UNCHANGED <<refresh, access, used, families, held, nextId, issuedRefresh, detected, redeemed>>
 
-\* token.rs token_exchange: state.tokens.put_access(new_token, ...) with
-\* family: subject.family.
-ExchangeStore(r) ==
+\* token.rs token_exchange: state.tokens.issue((new_token, new_ar), None)
+\* with family: subject.family.  On Err(Revoked) the request ends with
+\* invalid_grant.
+IssueExchange(r) ==
     /\ pc[r] = "exchanging"
-    /\ access' = IF MayStore(held[r]) THEN access \cup {<<held[r], nextId>>} ELSE access
-    /\ nextId' = nextId + 1
+    /\ IF MayIssue(held[r])
+          THEN /\ access' = access \cup {<<held[r], nextId>>}
+               /\ nextId' = nextId + 1
+          ELSE UNCHANGED <<access, nextId>>
     /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<refresh, used, held, issuedRefresh, detected, redeemed>>
+    /\ UNCHANGED <<refresh, used, families, held, issuedRefresh, detected, redeemed>>
 
 \* Every request has finished.  Not a code step: it keeps the end state from
 \* counting as a deadlock.
@@ -183,11 +187,10 @@ Next ==
     \/ \E r \in Requests, t \in Tokens : ReplayDetected(r, t)
     \/ \E r \in Requests, t \in Tokens : RejectUnknown(r, t)
     \/ \E r \in Requests : RefreshRefused(r)
-    \/ \E r \in Requests : StoreAccess(r)
-    \/ \E r \in Requests : StoreRefresh(r)
+    \/ \E r \in Requests : IssueRefresh(r)
     \/ \E r \in Requests, a \in Tokens : ExchangeRead(r, a)
     \/ \E r \in Requests : ExchangeRefused(r)
-    \/ \E r \in Requests : ExchangeStore(r)
+    \/ \E r \in Requests : IssueExchange(r)
     \/ AllDone
 
 Spec == Init /\ [][Next]_vars
