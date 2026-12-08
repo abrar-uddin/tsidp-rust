@@ -8,3 +8,5 @@ oidc-funnel-clients.json
 # compose.yaml reads TS_AUTHKEY from here
 .env
 .env.*
+# evidence from .claude/skills/verify-tsidp (transcripts hold throwaway dev secrets)
+/.verify/
