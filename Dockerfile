@@ -38,7 +38,7 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY tests ./tests
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=tsidp-registry-$TARGETARCH \
     --mount=type=cache,target=/src/target,id=tsidp-target-$TARGETARCH \
     set -eux; T="$(cat /rust-target)"; \
     TSIDP_VERSION="$VERSION" cargo build --release --locked --target "$T"; \
