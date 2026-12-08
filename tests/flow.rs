@@ -175,24 +175,6 @@ async fn full_code_flow_confidential_client() {
         "single audience must not carry azp"
     );
 
-    // code is single use
-    let form = format!(
-        "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb"
-    );
-    let resp = app
-        .clone()
-        .oneshot(
-            tailnet_req("POST", "/token")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(header::AUTHORIZATION, basic(&client.id, &client.secret))
-                .body(Body::from(form))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(resp).await["error"], "invalid_grant");
-
     // /userinfo
     let at = tok["access_token"].as_str().unwrap().to_string();
     let resp = app
@@ -264,6 +246,7 @@ async fn full_code_flow_confidential_client() {
 
     // refresh tokens are single use
     let resp = app
+        .clone()
         .oneshot(
             tailnet_req("POST", "/token")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -276,6 +259,23 @@ async fn full_code_flow_confidential_client() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    // code is single use
+    let form = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb"
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            tailnet_req("POST", "/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::AUTHORIZATION, basic(&client.id, &client.secret))
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["error"], "invalid_grant");
 }
 
 #[tokio::test]
@@ -756,6 +756,114 @@ async fn jwt_access_tokens_and_extra_claims_and_groups() {
     let ui = body_json(resp).await;
     assert_eq!(ui["email_verified"], true);
     assert_eq!(ui["groups"], serde_json::json!(["platform"]));
+}
+
+#[tokio::test]
+async fn a_replayed_code_revokes_the_tokens_of_the_first_use() {
+    let st = test_state(Config::for_tests(), None).await;
+    let client = add_client(&st, false).await;
+    let app = tailnet_router(st.clone());
+    let uri = format!(
+        "/authorize?client_id={}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+        client.id
+    );
+    let resp = app
+        .clone()
+        .oneshot(tailnet_req("GET", &uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let code = query_param(resp.headers()[header::LOCATION].to_str().unwrap(), "code").unwrap();
+    let redeem = || {
+        tailnet_req("POST", "/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, basic(&client.id, &client.secret))
+            .body(Body::from(format!(
+                "grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb"
+            )))
+            .unwrap()
+    };
+    let userinfo = |at: &str| {
+        tailnet_req("GET", "/userinfo")
+            .header(header::AUTHORIZATION, format!("Bearer {at}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let tok = body_json(app.clone().oneshot(redeem()).await.unwrap()).await;
+    let at = tok["access_token"].as_str().unwrap();
+    let resp = app.clone().oneshot(userinfo(at)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app.clone().oneshot(redeem()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = app.clone().oneshot(userinfo(at)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_exchange_does_not_extend_the_life_of_the_subject_token() {
+    let mut cfg = Config::for_tests();
+    cfg.enable_sts = true;
+    let st = test_state(cfg, None).await;
+    let client = add_client(&st, false).await;
+    let app = tailnet_router(st.clone());
+    let uri = format!(
+        "/authorize?client_id={}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+        client.id
+    );
+    let resp = app
+        .clone()
+        .oneshot(tailnet_req("GET", &uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let code = query_param(resp.headers()[header::LOCATION].to_str().unwrap(), "code").unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            tailnet_req("POST", "/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::AUTHORIZATION, basic(&client.id, &client.secret))
+                .body(Body::from(format!("grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok = body_json(resp).await;
+    let subject = tok["access_token"].as_str().unwrap();
+    let introspect = |token: String| {
+        tailnet_req("POST", "/introspect")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, basic(&client.id, &client.secret))
+            .body(Body::from(format!("token={token}")))
+            .unwrap()
+    };
+    let resp = app
+        .clone()
+        .oneshot(introspect(subject.to_string()))
+        .await
+        .unwrap();
+    let subject_exp = body_json(resp).await["exp"].as_i64().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let exchange = |auth: String| {
+        tailnet_req("POST", "/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, auth)
+            .body(Body::from(format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={subject}&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&audience=https%3A%2F%2Fmcp.example.com"
+        )))
+        .unwrap()
+    };
+    let resp = app
+        .clone()
+        .oneshot(exchange(basic(&client.id, &client.secret)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ex = body_json(resp).await;
+    let new_at = ex["access_token"].as_str().unwrap().to_string();
+    let resp = app.clone().oneshot(introspect(new_at)).await.unwrap();
+    let intro = body_json(resp).await;
+    assert_eq!(intro["active"], true);
+    assert!(intro["exp"].as_i64().unwrap() <= subject_exp);
 }
 
 #[tokio::test]

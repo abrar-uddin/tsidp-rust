@@ -17,7 +17,7 @@ use super::error::{EC_INVALID_CLIENT, OAuthError};
 use crate::capability::{allowed_resources, apply_extra_claims, granted_groups, user_matches};
 use crate::clients::Client;
 use crate::identity::Identity;
-use crate::tokens::{ActorClaim, AuthRequest, RefreshError};
+use crate::tokens::{ActorClaim, AuthRequest, RefreshError, Refused};
 use crate::util::{b64url, ct_eq, now_unix, random_hex};
 
 /// Clock skew allowance between `nbf` and `iat`.
@@ -188,6 +188,11 @@ async fn authorization_code_grant(
                 "invalid resource: not granted to this user",
             ));
         }
+        if !ar.resources.is_empty() && allowed.iter().any(|r| !ar.resources.contains(r)) {
+            return Err(OAuthError::invalid_request(
+                "requested resource not in the authorization request",
+            ));
+        }
         ar.resources = allowed;
     } else if !ar.resources.is_empty() {
         ar.resources = allowed_resources(
@@ -243,7 +248,7 @@ async fn refresh_token_grant(
         if allowed.is_empty() {
             return Err(OAuthError::invalid_request("resource validation failed"));
         }
-        if !ar.resources.is_empty() && allowed.iter().any(|r| !ar.resources.contains(r)) {
+        if allowed.iter().any(|r| !ar.resources.contains(r)) {
             return Err(OAuthError::invalid_request(
                 "requested resource not in original grant",
             ));
@@ -264,6 +269,25 @@ async fn refresh_token_grant(
     state.metrics.inc_refresh();
     state.metrics.inc_tokens();
     issue_tokens(state, caller, ar)
+}
+
+fn refused(r: Refused, revoked: &'static str) -> OAuthError {
+    match r {
+        Refused::Revoked => OAuthError::invalid_grant(revoked),
+        Refused::Full => OAuthError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "too many tokens are live; try again later",
+        ),
+    }
+}
+
+fn may_use_token(caller_id: &str, ar: &AuthRequest) -> bool {
+    caller_id == ar.client_id
+        || (!ar.exchanged_by.is_empty() && caller_id == ar.exchanged_by)
+        || ar.audiences.iter().any(|a| a == caller_id)
+        || ar.resources.iter().any(|r| r == caller_id)
+        || caller_id == format!("node:{}", ar.identity.node_id)
 }
 
 /// Mint an ID token, an access token and a refresh token for `ar`.
@@ -367,7 +391,7 @@ fn issue_tokens(
             (access_token.clone(), shared.clone()),
             Some((refresh_token.clone(), Arc::new(rt))),
         )
-        .map_err(|_| OAuthError::invalid_grant("the authorization was revoked"))?;
+        .map_err(|r| refused(r, "the authorization was revoked"))?;
 
     tracing::info!(
         for_user = %who.login_name,
@@ -562,7 +586,13 @@ async fn token_exchange(
             "invalid or expired subject token",
         )
     })?;
-    let who = subject.identity.clone();
+    if exchanging_client.is_none() && !may_use_token(&exchanging_client_id, &subject) {
+        state.metrics.denied();
+        return Err(OAuthError::access_denied(
+            "a caller without client credentials can exchange only a token that was issued to it",
+        ));
+    }
+    let who = state.revalidate(&subject.identity).await?;
 
     let allowed: Vec<String> = audiences
         .iter()
@@ -590,6 +620,7 @@ async fn token_exchange(
         let actor_ar = state
             .tokens
             .get_access(actor_token)
+            .filter(|a| may_use_token(&exchanging_client_id, a))
             .ok_or_else(|| OAuthError::invalid_request("invalid or expired actor_token"))?;
         actor = Some(ActorClaim {
             sub: actor_ar.identity.subject(),
@@ -599,7 +630,7 @@ async fn token_exchange(
     }
 
     let now = now_unix();
-    let exp = now + state.cfg.access_token_ttl;
+    let exp = (now + state.cfg.access_token_ttl).min(subject.valid_till);
     let new_ar = AuthRequest {
         family: subject.family.clone(),
         client_id: exchanging_client_id.clone(),
@@ -651,7 +682,7 @@ async fn token_exchange(
     state
         .tokens
         .issue((new_token.clone(), Arc::new(new_ar)), None)
-        .map_err(|_| OAuthError::invalid_grant("the subject token was revoked"))?;
+        .map_err(|r| refused(r, "the subject token was revoked"))?;
     state.metrics.inc_exchanges();
 
     let mut resp = json!({
@@ -686,11 +717,9 @@ pub async fn introspect(
     let Some(ar) = state.tokens.get_access(token) else {
         return Ok(inactive());
     };
-    if identify_client(&state, &caller, &headers, &form)
-        .await
-        .is_none()
-    {
-        return Ok(inactive());
+    match identify_client(&state, &caller, &headers, &form).await {
+        Some(id) if state.clients.get(&id).is_some() || may_use_token(&id, &ar) => {}
+        _ => return Ok(inactive()),
     }
     let issuer = if ar.issuer.is_empty() {
         state.require_issuer()?.url

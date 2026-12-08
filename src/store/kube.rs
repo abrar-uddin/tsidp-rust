@@ -199,7 +199,11 @@ impl StateStore for KubeSecretStore {
                     continue;
                 }
             };
-            if secret.get("data").and_then(|d| d.get(key)).is_some_and(|v| !v.is_null()) {
+            if secret
+                .get("data")
+                .and_then(|d| d.get(key))
+                .is_some_and(|v| !v.is_null())
+            {
                 return Ok(false);
             }
             let version = secret["metadata"]["resourceVersion"].clone();

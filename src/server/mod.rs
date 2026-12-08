@@ -415,8 +415,11 @@ pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
     let tailnet = tokio::net::TcpListener::bind(&state.cfg.listen)
         .await
         .map_err(|e| anyhow::anyhow!("binding tailnet listener {}: {e}", state.cfg.listen))?;
-    if !is_loopback_bind(&state.cfg.listen) {
-        tracing::warn!(listen = %state.cfg.listen, "tailnet listener is not bound to loopback; anything that can reach it can forge X-Forwarded-For. Keep it on 127.0.0.1 and let tailscale serve proxy to it.");
+    if !is_loopback_bind(&state.cfg.listen) && state.cfg.dev_identity.is_none() {
+        anyhow::bail!(
+            "the tailnet listener {} is not on loopback. A caller that can reach it can forge X-Forwarded-For. Use 127.0.0.1 and let tailscale serve proxy to it.",
+            state.cfg.listen
+        );
     }
     tracing::info!(listen = %state.cfg.listen, "tailnet listener (behind tailscale serve) ready");
     tasks.spawn(serve(tailnet, tailnet_router(state.clone()), rx.clone()));
@@ -497,12 +500,9 @@ pub async fn load_or_create_key(store: &dyn StateStore) -> anyhow::Result<Signin
                 tracing::info!(kid = k.kid, "loaded signing key");
                 return Ok(k);
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "existing {KEY_FILE} is unreadable; generating a new signing key (existing tokens will stop verifying)");
-                let k = SigningKey::generate()?;
-                store.put(KEY_FILE, &k.to_json()?).await?;
-                return Ok(k);
-            }
+            Err(e) => anyhow::bail!(
+                "the stored {KEY_FILE} is not a valid signing key ({e}). Delete it to let tsidp create a new key. Tokens that the old key signed will then fail verification."
+            ),
         }
     }
     let k = SigningKey::generate()?;
@@ -510,12 +510,14 @@ pub async fn load_or_create_key(store: &dyn StateStore) -> anyhow::Result<Signin
         tracing::info!(kid = k.kid, "generated new RSA signing key");
         return Ok(k);
     }
-    let bytes = store
-        .get(KEY_FILE)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("{KEY_FILE} was written by another process and then removed"))?;
+    let bytes = store.get(KEY_FILE).await?.ok_or_else(|| {
+        anyhow::anyhow!("{KEY_FILE} was written by another process and then removed")
+    })?;
     let k = SigningKey::from_json(&bytes)?;
-    tracing::info!(kid = k.kid, "another process wrote the signing key first; loaded it");
+    tracing::info!(
+        kid = k.kid,
+        "another process wrote the signing key first; loaded it"
+    );
     Ok(k)
 }
 
@@ -754,7 +756,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_rejects_bad_issuer_and_recovers_corrupt_key() {
+    async fn build_rejects_bad_issuer_and_a_corrupt_key() {
         let mut cfg = Config::for_tests();
         cfg.issuer_url = Some("::nope".into());
         assert!(
@@ -765,15 +767,16 @@ mod tests {
 
         let store = Arc::new(MemoryStore::default());
         store.put(KEY_FILE, b"garbage").await.unwrap();
-        let st = AppState::build_with(Config::for_tests(), store.clone())
+        let err = AppState::build_with(Config::for_tests(), store.clone())
             .await
-            .unwrap();
-        let fresh = SigningKey::from_json(&store.get(KEY_FILE).await.unwrap().unwrap()).unwrap();
-        assert_eq!(fresh.kid, st.key.kid, "a new key was written back");
-        let again = AppState::build_with(Config::for_tests(), store)
-            .await
-            .unwrap();
-        assert_eq!(again.key.kid, st.key.kid, "and is reused on the next start");
+            .err()
+            .expect("a corrupt key stops the start");
+        assert!(err.to_string().contains("not a valid signing key"), "{err}");
+        assert_eq!(
+            store.get(KEY_FILE).await.unwrap().unwrap(),
+            b"garbage",
+            "the stored bytes are not replaced"
+        );
     }
 
     #[tokio::test]

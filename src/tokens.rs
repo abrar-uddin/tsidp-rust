@@ -75,6 +75,7 @@ struct Inner {
     access: HashMap<String, Arc<AuthRequest>>,
     refresh: HashMap<String, Arc<AuthRequest>>,
     used_refresh: HashMap<String, (String, i64)>,
+    used_codes: HashMap<String, (String, i64)>,
     families: HashMap<String, Family>,
     revocations: u64,
 }
@@ -91,7 +92,15 @@ pub enum RefreshError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Revoked;
+pub enum Refused {
+    Revoked,
+    Full,
+}
+use Refused::{Full, Revoked};
+
+pub const MAX_CODES: usize = 10_000;
+pub const MAX_CODES_PER_SUBJECT: usize = 100;
+pub const MAX_ACCESS_TOKENS: usize = 100_000;
 
 fn revoke_family_locked(g: &mut Inner, family: &str) -> usize {
     let before = g.codes.len() + g.access.len() + g.refresh.len();
@@ -107,10 +116,24 @@ impl TokenStore {
         self.inner.lock().revocations
     }
 
-    pub fn put_code(&self, code: String, ar: AuthRequest, seen_revocations: u64) -> Result<(), Revoked> {
+    pub fn put_code(
+        &self,
+        code: String,
+        ar: AuthRequest,
+        seen_revocations: u64,
+    ) -> Result<(), Refused> {
         let mut g = self.inner.lock();
         if g.revocations != seen_revocations {
             return Err(Revoked);
+        }
+        let subject = ar.identity.subject();
+        let same_subject = g
+            .codes
+            .values()
+            .filter(|c| c.identity.subject() == subject)
+            .count();
+        if g.codes.len() >= MAX_CODES || same_subject >= MAX_CODES_PER_SUBJECT {
+            return Err(Full);
         }
         g.families.insert(
             ar.family.clone(),
@@ -124,20 +147,42 @@ impl TokenStore {
     }
 
     pub fn take_code(&self, code: &str) -> Option<AuthRequest> {
-        let ar = self.inner.lock().codes.remove(code)?;
-        if ar.is_expired(now_unix()) {
-            return None;
+        let mut g = self.inner.lock();
+        let now = now_unix();
+        match g.codes.remove(code) {
+            Some(ar) => {
+                g.used_codes
+                    .insert(code.to_string(), (ar.family.clone(), ar.valid_till));
+                (!ar.is_expired(now)).then_some(ar)
+            }
+            None => {
+                if let Some((family, exp)) = g.used_codes.remove(code) {
+                    if exp > now {
+                        let n = revoke_family_locked(&mut g, &family);
+                        tracing::warn!(
+                            family,
+                            revoked = n,
+                            "authorization code replayed; revoked every token derived from the same authorization"
+                        );
+                    }
+                }
+                None
+            }
         }
-        Some(ar)
     }
 
     pub fn issue(
         &self,
         access: (String, Arc<AuthRequest>),
         refresh: Option<(String, Arc<AuthRequest>)>,
-    ) -> Result<(), Revoked> {
+    ) -> Result<(), Refused> {
         let mut g = self.inner.lock();
-        let last = refresh.as_ref().map_or(access.1.valid_till, |r| r.1.valid_till);
+        let last = refresh
+            .as_ref()
+            .map_or(access.1.valid_till, |r| r.1.valid_till);
+        if g.access.len() >= MAX_ACCESS_TOKENS {
+            return Err(Full);
+        }
         let family = g.families.get_mut(&access.1.family).ok_or(Revoked)?;
         family.valid_till = family.valid_till.max(last);
         g.access.insert(access.0, access.1);
@@ -191,7 +236,8 @@ impl TokenStore {
         g.revocations += 1;
         g.families.retain(|_, f| f.client_id != client_id);
         let families = &g.families;
-        let keep = |ar: &AuthRequest| ar.client_id != client_id && families.contains_key(&ar.family);
+        let keep =
+            |ar: &AuthRequest| ar.client_id != client_id && families.contains_key(&ar.family);
         g.codes.retain(|_, ar| keep(ar));
         g.access.retain(|_, ar| keep(ar));
         g.refresh.retain(|_, ar| keep(ar));
@@ -205,6 +251,7 @@ impl TokenStore {
         g.access.retain(|_, ar| !ar.is_expired(now));
         g.refresh.retain(|_, ar| !ar.is_expired(now));
         g.used_refresh.retain(|_, (_, exp)| *exp > now);
+        g.used_codes.retain(|_, (_, exp)| *exp > now);
         g.families.retain(|_, f| f.valid_till > now);
         before - (g.codes.len() + g.access.len() + g.refresh.len() + g.used_refresh.len())
     }
@@ -246,8 +293,12 @@ mod tests {
 
     fn login(s: &TokenStore, family: &str, client: &str) -> Arc<AuthRequest> {
         let code = format!("code-{family}");
-        s.put_code(code.clone(), ar(family, client, now_unix() + 300), s.revocations())
-            .unwrap();
+        s.put_code(
+            code.clone(),
+            ar(family, client, now_unix() + 300),
+            s.revocations(),
+        )
+        .unwrap();
         let grant = Arc::new(s.take_code(&code).unwrap());
         s.issue(
             (format!("a-{family}"), grant.clone()),
@@ -260,8 +311,10 @@ mod tests {
     #[test]
     fn codes_are_single_use_and_expire() {
         let s = TokenStore::default();
-        s.put_code("live".into(), ar("f1", "c", now_unix() + 300), 0).unwrap();
-        s.put_code("dead".into(), ar("f2", "c", now_unix() - 1), 0).unwrap();
+        s.put_code("live".into(), ar("f1", "c", now_unix() + 300), 0)
+            .unwrap();
+        s.put_code("dead".into(), ar("f2", "c", now_unix() - 1), 0)
+            .unwrap();
         assert!(s.take_code("dead").is_none());
         assert!(s.take_code("live").is_some());
         assert!(s.take_code("live").is_none());
@@ -270,13 +323,24 @@ mod tests {
     #[test]
     fn cleanup_keeps_fresh_codes_and_drops_expired_tokens() {
         let s = TokenStore::default();
-        s.put_code("fresh".into(), ar("f1", "c", now_unix() + 300), 0).unwrap();
-        s.put_code("old".into(), ar("f2", "c", now_unix() + 300), 0).unwrap();
-        s.issue(("old-access".into(), Arc::new(ar("f2", "c", now_unix() - 5))), None)
+        s.put_code("fresh".into(), ar("f1", "c", now_unix() + 300), 0)
             .unwrap();
-        assert!(s.get_access("old-access").is_none(), "expired token removed on lookup");
-        s.issue(("old-access".into(), Arc::new(ar("f2", "c", now_unix() - 5))), None)
+        s.put_code("old".into(), ar("f2", "c", now_unix() + 300), 0)
             .unwrap();
+        s.issue(
+            ("old-access".into(), Arc::new(ar("f2", "c", now_unix() - 5))),
+            None,
+        )
+        .unwrap();
+        assert!(
+            s.get_access("old-access").is_none(),
+            "expired token removed on lookup"
+        );
+        s.issue(
+            ("old-access".into(), Arc::new(ar("f2", "c", now_unix() - 5))),
+            None,
+        )
+        .unwrap();
         assert_eq!(s.cleanup(), 1);
         assert_eq!(s.counts(), (2, 0, 0));
     }
@@ -297,7 +361,8 @@ mod tests {
     #[test]
     fn expired_refresh_token_is_invalid_and_its_tombstone_is_pruned() {
         let s = TokenStore::default();
-        s.put_code("c".into(), ar("fam", "c", now_unix() + 300), 0).unwrap();
+        s.put_code("c".into(), ar("fam", "c", now_unix() + 300), 0)
+            .unwrap();
         s.issue(
             ("a".into(), Arc::new(ar("fam", "c", now_unix() + 300))),
             Some(("dead".into(), Arc::new(ar("fam", "c", now_unix() - 1)))),
@@ -314,7 +379,10 @@ mod tests {
         let in_flight = s.take_refresh("r-fam").expect("first use");
         assert_eq!(s.take_refresh("r-fam").err(), Some(RefreshError::Reused));
         assert_eq!(
-            s.issue(("a1".into(), in_flight.clone()), Some(("r1".into(), in_flight))),
+            s.issue(
+                ("a1".into(), in_flight.clone()),
+                Some(("r1".into(), in_flight))
+            ),
             Err(Revoked)
         );
         assert!(s.get_access("a1").is_none());
@@ -324,12 +392,19 @@ mod tests {
     #[test]
     fn tokens_can_not_be_stored_after_the_client_was_revoked() {
         let s = TokenStore::default();
-        s.put_code("code".into(), ar("fam", "gone", now_unix() + 300), s.revocations())
-            .unwrap();
+        s.put_code(
+            "code".into(),
+            ar("fam", "gone", now_unix() + 300),
+            s.revocations(),
+        )
+        .unwrap();
         let in_flight = Arc::new(s.take_code("code").unwrap());
         s.revoke_client("gone");
         assert_eq!(
-            s.issue(("a".into(), in_flight.clone()), Some(("r".into(), in_flight))),
+            s.issue(
+                ("a".into(), in_flight.clone()),
+                Some(("r".into(), in_flight))
+            ),
             Err(Revoked)
         );
         assert_eq!(s.counts(), (0, 0, 0));
@@ -340,7 +415,10 @@ mod tests {
         let s = TokenStore::default();
         let seen = s.revocations();
         s.revoke_client("gone");
-        assert_eq!(s.put_code("code".into(), ar("fam", "gone", now_unix() + 300), seen), Err(Revoked));
+        assert_eq!(
+            s.put_code("code".into(), ar("fam", "gone", now_unix() + 300), seen),
+            Err(Revoked)
+        );
         assert!(s.take_code("code").is_none());
     }
 
@@ -354,10 +432,46 @@ mod tests {
         s.issue(("x-fa".into(), Arc::new(exchanged)), None).unwrap();
         s.revoke_client("a");
         assert!(s.get_access("a-fa").is_none());
-        assert!(s.get_access("x-fa").is_none(), "token exchanged from a revoked family");
+        assert!(
+            s.get_access("x-fa").is_none(),
+            "token exchanged from a revoked family"
+        );
         assert_eq!(s.take_refresh("r-fa").err(), Some(RefreshError::Invalid));
         assert!(s.get_access("a-fb").is_some());
         assert_eq!(s.counts(), (0, 1, 1));
+    }
+
+    #[test]
+    fn a_replayed_code_revokes_the_tokens_that_the_first_use_issued() {
+        let s = TokenStore::default();
+        login(&s, "fam", "c");
+        login(&s, "other", "c");
+        assert!(s.take_code("code-fam").is_none());
+        assert!(s.get_access("a-fam").is_none());
+        assert_eq!(s.take_refresh("r-fam").err(), Some(RefreshError::Invalid));
+        assert!(s.get_access("a-other").is_some());
+    }
+
+    #[test]
+    fn one_subject_can_not_hold_more_than_the_code_limit() {
+        let s = TokenStore::default();
+        for i in 0..MAX_CODES_PER_SUBJECT {
+            s.put_code(
+                format!("c{i}"),
+                ar(&format!("f{i}"), "c", now_unix() + 300),
+                0,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.put_code("more".into(), ar("fx", "c", now_unix() + 300), 0),
+            Err(Full)
+        );
+        let mut other = ar("fy", "c", now_unix() + 300);
+        let mut who = Identity::dev("other@b");
+        who.user_id += 1;
+        other.identity = Arc::new(who);
+        assert_eq!(s.put_code("other".into(), other, 0), Ok(()));
     }
 
     #[test]
@@ -367,6 +481,9 @@ mod tests {
             client_id: String::new(),
             act: None,
         };
-        assert_eq!(serde_json::to_value(&act).unwrap(), serde_json::json!({"sub": "s"}));
+        assert_eq!(
+            serde_json::to_value(&act).unwrap(),
+            serde_json::json!({"sub": "s"})
+        );
     }
 }

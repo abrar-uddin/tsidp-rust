@@ -255,6 +255,12 @@ pub async fn new_client(
             return Ok(view(&format!("Invalid redirect URI '{u}': {reason}")));
         }
     }
+    if uris.len() > crate::clients::MAX_REDIRECT_URIS {
+        return Ok(view("Too many redirect URIs"));
+    }
+    if let Err(reason) = crate::clients::validate_client_name(&name) {
+        return Ok(view(&format!("Invalid name: {reason}")));
+    }
     let c = Client::new(&name, uris.clone(), public);
     if let Err(e) = state.clients.insert(c.clone()).await {
         tracing::error!(error = %e, "client create: could not write clients db");
@@ -386,16 +392,32 @@ pub async fn edit_client(
                     ));
                 }
             }
+            if uris.len() > crate::clients::MAX_REDIRECT_URIS {
+                return Ok(show(&preview, None, Some("Too many redirect URIs"), None));
+            }
+            if let Err(reason) = crate::clients::validate_client_name(&name) {
+                return Ok(show(
+                    &preview,
+                    None,
+                    Some(&format!("Invalid name: {reason}")),
+                    None,
+                ));
+            }
+            let uris_changed = client.redirect_uris != uris;
             if let Err(e) = state
                 .clients
                 .update(&id, move |c| {
                     c.name = name;
                     c.redirect_uris = uris;
+                    c.legacy_redirect_uri = String::new();
                 })
                 .await
             {
                 tracing::error!(error = %e, "client update: could not write clients db");
                 return Ok(show(&preview, None, Some("Failed to update client"), None));
+            }
+            if uris_changed {
+                state.tokens.revoke_client(&id);
             }
             Ok(show(
                 &preview,

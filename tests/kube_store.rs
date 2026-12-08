@@ -90,7 +90,14 @@ async fn put_new_keeps_the_first_value_and_survives_a_write_to_another_key() {
     assert_eq!(store.get("oidc-key.json").await.unwrap().unwrap(), b"first");
     store.put("oidc-funnel-clients.json", b"{}").await.unwrap();
     assert!(store.put_new("other", b"x").await.unwrap());
-    assert_eq!(store.get("oidc-funnel-clients.json").await.unwrap().unwrap(), b"{}");
+    assert_eq!(
+        store
+            .get("oidc-funnel-clients.json")
+            .await
+            .unwrap()
+            .unwrap(),
+        b"{}"
+    );
 }
 
 #[tokio::test]
@@ -106,7 +113,10 @@ async fn two_first_starts_on_one_state_end_with_one_signing_key() {
     assert_eq!(ka.kid, kb.kid);
     let stored = tsidp::server::load_or_create_key(&a).await.unwrap();
     assert_eq!(stored.kid, ka.kid);
-    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     assert_eq!(left, ["oidc-key.json"]);
 
     let api = MockKubeApi::start().await;

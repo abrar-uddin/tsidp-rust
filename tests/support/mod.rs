@@ -321,13 +321,17 @@ async fn kube_patch(
     let Some(secret) = m.get_mut(&format!("{ns}/{name}")) else {
         return (StatusCode::NOT_FOUND, "missing").into_response();
     };
-    let current = secret["metadata"]["resourceVersion"].as_str().unwrap_or("0").to_string();
+    let current = secret["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap_or("0")
+        .to_string();
     if let Some(want) = patch["metadata"]["resourceVersion"].as_str() {
         if want != current {
             return (StatusCode::CONFLICT, "resourceVersion mismatch").into_response();
         }
     }
-    secret["metadata"]["resourceVersion"] = json!((current.parse::<u64>().unwrap_or(0) + 1).to_string());
+    secret["metadata"]["resourceVersion"] =
+        json!((current.parse::<u64>().unwrap_or(0) + 1).to_string());
     if secret.get("data").map(|d| d.is_null()).unwrap_or(true) {
         secret["data"] = json!({});
     }

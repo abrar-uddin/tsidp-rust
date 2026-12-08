@@ -818,15 +818,17 @@ async fn token_grant_edge_cases() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["scope"], "openid");
     let rt = body["refresh_token"].as_str().unwrap().to_string();
-    // the wildcard grant lets a refresh add a resource; it shows up in aud
     let (status, body) = token_form(
         &app,
         &c,
         format!("grant_type=refresh_token&refresh_token={rt}&resource=https%3A%2F%2Fanything"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(body["access_token"].as_str().is_some());
+    assert_eq!(
+        (status, body["error"].as_str().unwrap()),
+        (StatusCode::BAD_REQUEST, "invalid_request"),
+        "a refresh can not add a resource that the first grant did not have"
+    );
 
     // introspection: missing token, unknown token, expired-by-config token
     let resp = app

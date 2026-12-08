@@ -16,7 +16,6 @@ use super::caller::Caller;
 use super::error::OAuthError;
 use crate::clients::{
     AUTH_METHOD_BASIC, AUTH_METHOD_NONE, Client, generate_client_secret, split_redirect_uris,
-    validate_redirect_uri,
 };
 
 #[derive(Debug, Deserialize, Default)]
@@ -81,14 +80,41 @@ pub async fn register(
             "redirect_uris is required",
         ));
     }
-    for u in &req.redirect_uris {
-        if let Err(reason) = validate_redirect_uri(u, state.cfg.allow_http_redirect_uris) {
-            return Err(OAuthError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_redirect_uri",
-                format!("{u}: {reason}"),
-            ));
-        }
+    let metadata =
+        |d: String| OAuthError::new(StatusCode::BAD_REQUEST, "invalid_client_metadata", d);
+    crate::clients::validate_redirect_uris(&req.redirect_uris, state.cfg.allow_http_redirect_uris)
+        .map_err(|d| OAuthError::new(StatusCode::BAD_REQUEST, "invalid_redirect_uri", d))?;
+    crate::clients::validate_client_name(&req.client_name).map_err(metadata)?;
+    let strings = [
+        &req.token_endpoint_auth_method,
+        &req.client_uri,
+        &req.logo_uri,
+        &req.scope,
+        &req.application_type,
+    ];
+    let lists = [&req.grant_types, &req.response_types, &req.contacts];
+    if strings
+        .iter()
+        .any(|s| s.len() > crate::clients::MAX_URI_LEN)
+        || lists.iter().any(|l| {
+            l.len() > crate::clients::MAX_REDIRECT_URIS
+                || l.iter().any(|s| s.len() > crate::clients::MAX_URI_LEN)
+        })
+    {
+        return Err(metadata("a metadata field is too long".into()));
+    }
+    let registered = state
+        .clients
+        .list()
+        .iter()
+        .filter(|c| c.dynamically_registered)
+        .count();
+    if registered >= crate::clients::MAX_DCR_CLIENTS {
+        return Err(OAuthError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "the limit of dynamically registered clients is reached; an administrator must delete unused clients",
+        ));
     }
     let public = req.token_endpoint_auth_method == AUTH_METHOD_NONE;
     let mut c = Client::new(&req.client_name, req.redirect_uris, public);
@@ -199,10 +225,9 @@ pub async fn clients_new(
     if uris.is_empty() || name.trim().is_empty() {
         return Err(OAuthError::invalid_request("missing redirect_uri or name"));
     }
-    for u in &uris {
-        validate_redirect_uri(u, state.cfg.allow_http_redirect_uris)
-            .map_err(|r| OAuthError::invalid_request(format!("invalid redirect URI {u}: {r}")))?;
-    }
+    crate::clients::validate_redirect_uris(&uris, state.cfg.allow_http_redirect_uris)
+        .map_err(|r| OAuthError::invalid_request(format!("invalid redirect URI {r}")))?;
+    crate::clients::validate_client_name(name.trim()).map_err(OAuthError::invalid_request)?;
     let c = Client::new(name.trim(), uris, public);
     state
         .clients

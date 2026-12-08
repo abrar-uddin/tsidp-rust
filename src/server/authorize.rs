@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::AppState;
 use super::caller::Caller;
 use super::error::{EC_ACCESS_DENIED, EC_INVALID_REQUEST, EC_INVALID_SCOPE, OAuthError};
-use crate::tokens::AuthRequest;
+use crate::tokens::{AuthRequest, Refused};
 use crate::util::{now_unix, random_hex};
 
 /// Parameters from the query string (GET) or a form body (POST, RFC 6749
@@ -225,13 +225,18 @@ pub async fn authorize(
         audiences: Vec::new(),
         actor: None,
     };
-    if state.tokens.put_code(code.clone(), ar, seen_revocations).is_err() {
-        return Ok(redirect_error(
-            redirect_uri,
-            EC_ACCESS_DENIED,
-            "a client was revoked during this request; start the login again",
-            req_state,
-        ));
+    if let Err(refused) = state.tokens.put_code(code.clone(), ar, seen_revocations) {
+        let (error, description) = match refused {
+            Refused::Revoked => (
+                EC_ACCESS_DENIED,
+                "a client was revoked during this request; start the login again",
+            ),
+            Refused::Full => (
+                "temporarily_unavailable",
+                "too many logins are in progress; try again in a few minutes",
+            ),
+        };
+        return Ok(redirect_error(redirect_uri, error, description, req_state));
     }
     state.metrics.inc_codes();
 

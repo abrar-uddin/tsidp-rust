@@ -164,7 +164,35 @@ const DANGEROUS_SCHEMES: &[&str] = &[
 /// allowed. Plain `http://` is only accepted for loopback hosts (RFC 8252
 /// §7.3) unless `allow_http` is set. Returns a human readable reason when
 /// invalid.
+pub const MAX_NAME_LEN: usize = 200;
+pub const MAX_URI_LEN: usize = 2048;
+pub const MAX_REDIRECT_URIS: usize = 20;
+pub const MAX_DCR_CLIENTS: usize = 1000;
+
+pub fn validate_client_name(name: &str) -> Result<(), String> {
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err(format!("the name is longer than {MAX_NAME_LEN} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name contains a control character".into());
+    }
+    Ok(())
+}
+
+pub fn validate_redirect_uris(uris: &[String], allow_http: bool) -> Result<(), String> {
+    if uris.len() > MAX_REDIRECT_URIS {
+        return Err(format!("more than {MAX_REDIRECT_URIS} redirect URIs"));
+    }
+    for u in uris {
+        validate_redirect_uri(u, allow_http).map_err(|reason| format!("{u}: {reason}"))?;
+    }
+    Ok(())
+}
+
 pub fn validate_redirect_uri(uri: &str, allow_http: bool) -> Result<(), String> {
+    if uri.len() > MAX_URI_LEN {
+        return Err(format!("longer than {MAX_URI_LEN} bytes"));
+    }
     let parsed =
         url::Url::parse(uri).map_err(|_| "must be a valid URI with a scheme".to_string())?;
     let scheme = parsed.scheme();
@@ -238,11 +266,30 @@ impl ClientRegistry {
         for c in next.values_mut() {
             c.normalise();
         }
-        self.store
+        if let Err(e) = self
+            .store
             .put(CLIENTS_KEY, &serde_json::to_vec_pretty(&next)?)
-            .await?;
+            .await
+        {
+            self.resync().await;
+            return Err(e);
+        }
         *self.clients.write() = next;
         Ok(true)
+    }
+
+    async fn resync(&self) {
+        let stored = match self.store.get(CLIENTS_KEY).await {
+            Ok(Some(bytes)) => serde_json::from_slice::<HashMap<String, Client>>(&bytes).ok(),
+            Ok(None) => Some(HashMap::new()),
+            Err(_) => None,
+        };
+        match stored {
+            Some(map) => *self.clients.write() = map,
+            None => tracing::warn!(
+                "a client write failed and the store is not readable; memory can be behind the store until the next write"
+            ),
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<Client> {
@@ -423,7 +470,11 @@ mod write_order_tests {
     }
 
     async fn persisted_ids(store: &SlowFirstPut) -> Vec<String> {
-        let bytes = store.get(CLIENTS_KEY).await.unwrap().unwrap_or_else(|| b"{}".to_vec());
+        let bytes = store
+            .get(CLIENTS_KEY)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| b"{}".to_vec());
         let map: HashMap<String, Client> = serde_json::from_slice(&bytes).unwrap();
         let mut ids: Vec<String> = map.into_keys().collect();
         ids.sort();
@@ -497,7 +548,11 @@ mod write_order_tests {
         store.fail.store(true, Ordering::SeqCst);
         assert!(reg.insert(client("x")).await.is_err());
         assert!(reg.delete("a").await.is_err());
-        assert!(reg.update("a", |c| c.name = "renamed".into()).await.is_err());
+        assert!(
+            reg.update("a", |c| c.name = "renamed".into())
+                .await
+                .is_err()
+        );
         assert_eq!(memory_ids(&reg), ["a"]);
         assert_eq!(reg.get("a").unwrap().name, "a");
         assert_eq!(persisted_ids(&store).await, ["a"]);
