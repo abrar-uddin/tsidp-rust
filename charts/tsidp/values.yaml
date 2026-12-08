@@ -9,7 +9,7 @@ image:
 tailscale:
   image:
     repository: tailscale/tailscale
-    tag: v1.96.5
+    tag: v1.106.4
   # Hostname on the tailnet -> https://<hostname>.<tailnet>.ts.net
   hostname: idp
   # Name of an existing Secret with key TS_AUTHKEY (auth key or OAuth client

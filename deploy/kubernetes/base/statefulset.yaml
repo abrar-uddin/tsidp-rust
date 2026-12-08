@@ -41,7 +41,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: tailscale
-          image: tailscale/tailscale:v1.96.5
+          image: tailscale/tailscale:v1.106.4
           env:
             - name: TS_KUBE_SECRET
               value: tsidp-tailscale-state
