@@ -1,9 +1,10 @@
-ClientStore ClientStoreHolds pass
-ClientStore ClientStoreBreaks fail
-KeyInit KeyInitHolds pass
-KeyInit KeyInitBreaks fail
-ServeLink ServeLinkHolds pass
-ServeLink ServeLinkBreaks fail
+ClientStore ClientStore pass
+ClientStore ClientStoreMutant fail
+ClientStore ClientStoreLostReply fail
+KeyInit KeyInit pass
+KeyInit KeyInitMutant fail
+ServeLink ServeLink pass
+ServeLink ServeLinkMutant fail
 TokenFamily TokenFamily pass
 TokenFamily TokenFamilyMutant fail
 AuthCode AuthCode pass

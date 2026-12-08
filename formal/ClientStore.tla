@@ -7,17 +7,22 @@
 (* call insert, update and delete (src/server/registration.rs and          *)
 (* src/server/ui.rs).                                                      *)
 (*                                                                         *)
-(* insert, update and delete each take the parking_lot write lock on the   *)
-(* map, change it and drop the lock.  Then persist takes the read lock,    *)
-(* clones the map and drops the lock.  Then it awaits store.put with no    *)
-(* lock held.  So a request is three steps: mutate, snapshot, write, and   *)
-(* other requests run between any two of them.  Nothing orders two puts.   *)
+(* Since 1ed237b, insert, update and delete all go through commit.  commit *)
+(* takes the async writes lock and holds it to the end.  Under it, it      *)
+(* clones the map and applies the change to the clone, awaits store.put    *)
+(* with the clone, and only after put succeeds replaces the map in memory. *)
+(* Other requests run at the put await, but none can write: they wait on   *)
+(* the writes lock.  So a request is three steps: begin (lock, clone,      *)
+(* change), the backend write, and apply (memory, unlock, reply).          *)
+(*                                                                         *)
+(* Mutant = TRUE is the code before 1ed237b: no writes lock, memory is     *)
+(* changed first under the map lock, then persist clones the map, then     *)
+(* store.put runs with no lock held.                                       *)
 (*                                                                         *)
 (* FileStore.put writes a temp file and renames it over the clients file;  *)
-(* the rename is the one step that changes what is persisted, and the last *)
-(* rename wins.  KubeSecretStore.put sends a merge patch that replaces the *)
-(* whole clients key, with no resourceVersion; the last patch wins.  Both  *)
-(* are modelled as one atomic Commit of the request's snapshot.            *)
+(* the rename is the one step that changes what is persisted.             *)
+(* KubeSecretStore.put sends a merge patch that replaces the whole clients *)
+(* key.  Both are modelled as one atomic write of the request's map.      *)
 (*                                                                         *)
 (* Each action names the code it stands for.  When that code changes,      *)
 (* change the action to match before trusting a result.                    *)
@@ -29,22 +34,31 @@ CONSTANTS
                    \* request r makes the client whose id is r (random_hex ids
                    \* are fresh, so two creates never share an id).
     Existing,      \* clients loaded from the backend at startup
-    CanFail        \* TRUE: store.put can return an error
+    CanFail,       \* TRUE: store.put can return an error before it writes
+    LostReply,     \* TRUE: store.put can write and still return an error
+                   \* (the PATCH lands, the reply times out)
+    Mutant         \* FALSE is the code today.  TRUE removes the writes lock
+                   \* in commit and changes memory before the backend write,
+                   \* as the code before 1ed237b did.
 
 VARIABLES
     mem,           \* ClientRegistry.clients: id -> value, or Absent
     disk,          \* the clients file / the Secret key oidc-funnel-clients.json
+    lock,          \* ClientRegistry.writes: the request that holds it, or None
     pc,            \* where each request is
-    snap,          \* the clone persist took under the read lock
+    snap,          \* the map this request will write (commit's next, or the
+                   \* clone persist took in the old code)
     op,            \* what each request does
     createdAck,    \* history: ids whose create returned success to the admin
     deletedAck,    \* history: ids whose delete returned success to the admin
-    removed,       \* history: ids that some delete took out of memory
+    removed,       \* history: ids that some delete took out of memory or out
+                   \* of the backend
     failed         \* history: requests whose store.put returned an error
 
-vars == <<mem, disk, pc, snap, op, createdAck, deletedAck, removed, failed>>
+vars == <<mem, disk, lock, pc, snap, op, createdAck, deletedAck, removed, failed>>
 
 Absent == "absent"
+None == "none"
 Ids == Existing \cup Requests
 \* "v0" is a value from startup or a create; an update by request r writes r.
 Vals == {"v0"} \cup Requests
@@ -55,7 +69,8 @@ Ops == {NoOp} \cup ({"create", "update", "delete"} \X Ids)
 TypeOK ==
     /\ mem \in Map
     /\ disk \in Map
-    /\ pc \in [Requests -> {"idle", "mutated", "snapped", "done", "failed"}]
+    /\ lock \in Requests \cup {None}
+    /\ pc \in [Requests -> {"idle", "mutated", "snapped", "written", "done", "failed"}]
     /\ snap \in [Requests -> Map \cup {NoOp}]
     /\ op \in [Requests -> Ops]
     /\ createdAck \subseteq Ids
@@ -67,6 +82,7 @@ TypeOK ==
 Init ==
     /\ mem = [id \in Ids |-> IF id \in Existing THEN "v0" ELSE Absent]
     /\ disk = mem
+    /\ lock = None
     /\ pc = [r \in Requests |-> "idle"]
     /\ snap = [r \in Requests |-> NoOp]
     /\ op = [r \in Requests |-> NoOp]
@@ -75,98 +91,186 @@ Init ==
     /\ removed = {}
     /\ failed = {}
 
+Ack(r) ==
+    /\ createdAck' = IF op[r][1] = "create" THEN createdAck \cup {op[r][2]} ELSE createdAck
+    /\ deletedAck' = IF op[r][1] = "delete" THEN deletedAck \cup {op[r][2]} ELSE deletedAck
+
+\* A delete whose map reaches the backend has removed the id there.
+RemovedOnWrite(r) ==
+    removed' = IF op[r][1] = "delete" THEN removed \cup {op[r][2]} ELSE removed
+
+Unlock(r) == lock' = IF lock = r THEN None ELSE lock
+
 (***************************************************************************)
-(* Step 1: change memory under the write lock                              *)
+(* Code today (Mutant = FALSE), step 1: commit takes the writes lock       *)
+(* (clients.rs line 233), clones the map under the read lock (line 234)    *)
+(* and applies the change to the clone (line 235).  No await between the   *)
+(* lock and the change, and nothing else writes the map, so one step.      *)
 (***************************************************************************)
 
-\* clients.rs ClientRegistry::insert line 262, called from
+\* clients.rs ClientRegistry::insert line 266, called from
 \* registration.rs register (DCR) and clients_new, and ui.rs new_client.
+BeginCreate(r) ==
+    /\ ~Mutant
+    /\ pc[r] = "idle"
+    /\ lock = None
+    /\ lock' = r
+    /\ snap' = [snap EXCEPT ![r] = [mem EXCEPT ![r] = "v0"]]
+    /\ op' = [op EXCEPT ![r] = <<"create", r>>]
+    /\ pc' = [pc EXCEPT ![r] = "snapped"]
+    /\ UNCHANGED <<mem, disk, createdAck, deletedAck, removed, failed>>
+
+\* clients.rs ClientRegistry::update line 276, called from
+\* registration.rs client_rotate_secret and ui.rs edit_client (save,
+\* regenerate_secret).  The client is present: f changes it in the clone.
+BeginUpdate(r, id) ==
+    /\ ~Mutant
+    /\ pc[r] = "idle"
+    /\ lock = None
+    /\ mem[id] # Absent
+    /\ lock' = r
+    /\ snap' = [snap EXCEPT ![r] = [mem EXCEPT ![id] = r]]
+    /\ op' = [op EXCEPT ![r] = <<"update", id>>]
+    /\ pc' = [pc EXCEPT ![r] = "snapped"]
+    /\ UNCHANGED <<mem, disk, createdAck, deletedAck, removed, failed>>
+
+\* clients.rs ClientRegistry::delete line 280, called from
+\* registration.rs client_by_id (DELETE) and ui.rs edit_client (delete).
+BeginDelete(r, id) ==
+    /\ ~Mutant
+    /\ pc[r] = "idle"
+    /\ lock = None
+    /\ mem[id] # Absent
+    /\ lock' = r
+    /\ snap' = [snap EXCEPT ![r] = [mem EXCEPT ![id] = Absent]]
+    /\ op' = [op EXCEPT ![r] = <<"delete", id>>]
+    /\ pc' = [pc EXCEPT ![r] = "snapped"]
+    /\ UNCHANGED <<mem, disk, createdAck, deletedAck, removed, failed>>
+
+\* clients.rs commit lines 235-237 (change returns false), or the
+\* handler's earlier clients.get: the client is gone.  Returns not found or
+\* Ok(false) with no write.  Today the lock is taken and dropped in this
+\* step; the old code took no lock.
+MissingClient(r, id) ==
+    /\ pc[r] = "idle"
+    /\ Mutant \/ lock = None
+    /\ mem[id] = Absent
+    /\ op' = [op EXCEPT ![r] = <<"update", id>>]
+    /\ pc' = [pc EXCEPT ![r] = "done"]
+    /\ UNCHANGED <<mem, disk, lock, snap, createdAck, deletedAck, removed, failed>>
+
+(***************************************************************************)
+(* Code today, step 2: store.put(...).await with the writes lock held      *)
+(* (clients.rs lines 241-243).                                             *)
+(***************************************************************************)
+
+\* file.rs FileStore::put line 43 (rename) or kube.rs KubeSecretStore::put
+\* lines 168-190 (PATCH) succeeds.  The await has not resumed yet.
+Write(r) ==
+    /\ ~Mutant
+    /\ pc[r] = "snapped"
+    /\ disk' = snap[r]
+    /\ RemovedOnWrite(r)
+    /\ pc' = [pc EXCEPT ![r] = "written"]
+    /\ UNCHANGED <<mem, lock, snap, op, createdAck, deletedAck, failed>>
+
+(***************************************************************************)
+(* Code today, step 3: the put returned Ok.  commit replaces the map       *)
+(* (clients.rs line 244) with no await before it, drops the writes lock    *)
+(* and the handler returns success.                                        *)
+(***************************************************************************)
+
+Apply(r) ==
+    /\ ~Mutant
+    /\ pc[r] = "written"
+    /\ mem' = snap[r]
+    /\ Ack(r)
+    /\ Unlock(r)
+    /\ pc' = [pc EXCEPT ![r] = "done"]
+    /\ UNCHANGED <<disk, snap, op, removed, failed>>
+
+(***************************************************************************)
+(* Old code (Mutant = TRUE): change memory under the map lock, then        *)
+(* persist clones the map, then store.put with no lock held.               *)
+(***************************************************************************)
+
+\* Old clients.rs insert: clients.write().insert, then persist.
 MutateCreate(r) ==
+    /\ Mutant
     /\ pc[r] = "idle"
     /\ mem' = [mem EXCEPT ![r] = "v0"]
     /\ op' = [op EXCEPT ![r] = <<"create", r>>]
     /\ pc' = [pc EXCEPT ![r] = "mutated"]
-    /\ UNCHANGED <<disk, snap, createdAck, deletedAck, removed, failed>>
+    /\ UNCHANGED <<disk, lock, snap, createdAck, deletedAck, removed, failed>>
 
-\* clients.rs ClientRegistry::update lines 269-273, called from
-\* registration.rs client_rotate_secret and ui.rs edit_client (save,
-\* regenerate_secret).  The client is present: f changes it.
+\* Old clients.rs update: f on the map entry under the write lock.
 MutateUpdate(r, id) ==
+    /\ Mutant
     /\ pc[r] = "idle"
     /\ mem[id] # Absent
     /\ mem' = [mem EXCEPT ![id] = r]
     /\ op' = [op EXCEPT ![r] = <<"update", id>>]
     /\ pc' = [pc EXCEPT ![r] = "mutated"]
-    /\ UNCHANGED <<disk, snap, createdAck, deletedAck, removed, failed>>
+    /\ UNCHANGED <<disk, lock, snap, createdAck, deletedAck, removed, failed>>
 
-\* clients.rs ClientRegistry::delete line 280, called from
-\* registration.rs client_by_id (DELETE) and ui.rs edit_client (delete).
+\* Old clients.rs delete: clients.write().remove, then persist.
 MutateDelete(r, id) ==
+    /\ Mutant
     /\ pc[r] = "idle"
     /\ mem[id] # Absent
     /\ mem' = [mem EXCEPT ![id] = Absent]
     /\ removed' = removed \cup {id}
     /\ op' = [op EXCEPT ![r] = <<"delete", id>>]
     /\ pc' = [pc EXCEPT ![r] = "mutated"]
-    /\ UNCHANGED <<disk, snap, createdAck, deletedAck, failed>>
+    /\ UNCHANGED <<disk, lock, snap, createdAck, deletedAck, failed>>
 
-\* clients.rs update line 270 / delete line 280 (or the handler's earlier
-\* clients.get): the client is gone.  Returns not found or Ok(false) with
-\* no persist.
-MissingClient(r, id) ==
-    /\ pc[r] = "idle"
-    /\ mem[id] = Absent
-    /\ op' = [op EXCEPT ![r] = <<"update", id>>]
-    /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<mem, disk, snap, createdAck, deletedAck, removed, failed>>
-
-(***************************************************************************)
-(* Step 2: persist clones the map under the read lock                      *)
-(***************************************************************************)
-
-\* clients.rs ClientRegistry::persist line 234.
+\* Old clients.rs persist: clone the map under the read lock.
 Snapshot(r) ==
+    /\ Mutant
     /\ pc[r] = "mutated"
     /\ snap' = [snap EXCEPT ![r] = mem]
     /\ pc' = [pc EXCEPT ![r] = "snapped"]
-    /\ UNCHANGED <<mem, disk, op, createdAck, deletedAck, removed, failed>>
+    /\ UNCHANGED <<mem, disk, lock, op, createdAck, deletedAck, removed, failed>>
 
-(***************************************************************************)
-(* Step 3: store.put(...).await with no lock held (clients.rs line 240)    *)
-(***************************************************************************)
-
-Ack(r) ==
-    /\ createdAck' = IF op[r][1] = "create" THEN createdAck \cup {op[r][2]} ELSE createdAck
-    /\ deletedAck' = IF op[r][1] = "delete" THEN deletedAck \cup {op[r][2]} ELSE deletedAck
-
-\* file.rs FileStore::put line 43 (rename) or kube.rs KubeSecretStore::put
-\* line 171 (PATCH) succeeds.  The handler returns success.
-Commit(r) ==
+\* Old persist: store.put succeeds and the handler returns success.
+OldCommit(r) ==
+    /\ Mutant
     /\ pc[r] = "snapped"
     /\ disk' = snap[r]
     /\ Ack(r)
     /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<mem, snap, op, removed, failed>>
+    /\ UNCHANGED <<mem, lock, snap, op, removed, failed>>
 
-\* file.rs FileStore::put lines 40-49 or kube.rs KubeSecretStore::put
-\* lines 167-186 returns an error before the commit.  Memory is not rolled
-\* back.  The handler reports failure.
+(***************************************************************************)
+(* Failed backend writes, both versions                                    *)
+(***************************************************************************)
+
+\* file.rs FileStore::put lines 35-49 or kube.rs KubeSecretStore::put
+\* lines 168-190 returns an error before anything is written.  Today the
+\* ? on clients.rs line 243 returns before line 244, so memory is
+\* unchanged, and the lock guard drops.  In the old code memory already
+\* had the change.  The handler reports failure.
 WriteFails(r) ==
     /\ CanFail
     /\ pc[r] = "snapped"
     /\ failed' = failed \cup {r}
+    /\ Unlock(r)
     /\ pc' = [pc EXCEPT ![r] = "failed"]
     /\ UNCHANGED <<mem, disk, snap, op, createdAck, deletedAck, removed>>
 
-\* kube.rs KubeSecretStore::put line 178: the PATCH reached the API server
-\* but the response was lost (reqwest timeout).  Persisted, reported failed.
+\* kube.rs KubeSecretStore::put: the PATCH reached the API server but the
+\* reply was lost (reqwest timeout of 15 s, kube.rs line 70).  The map is
+\* persisted and put returns an error.  Today memory is not changed and
+\* the lock guard drops.  The handler reports failure.
 CommitUnacked(r) ==
-    /\ CanFail
+    /\ LostReply
     /\ pc[r] = "snapped"
     /\ disk' = snap[r]
+    /\ IF Mutant THEN UNCHANGED removed ELSE RemovedOnWrite(r)
     /\ failed' = failed \cup {r}
+    /\ Unlock(r)
     /\ pc' = [pc EXCEPT ![r] = "failed"]
-    /\ UNCHANGED <<mem, snap, op, createdAck, deletedAck, removed>>
+    /\ UNCHANGED <<mem, snap, op, createdAck, deletedAck>>
 
 Finished(r) == pc[r] \in {"done", "failed"}
 
@@ -177,12 +281,17 @@ AllDone ==
     /\ UNCHANGED vars
 
 Next ==
+    \/ \E r \in Requests : BeginCreate(r)
+    \/ \E r \in Requests, id \in Ids : BeginUpdate(r, id)
+    \/ \E r \in Requests, id \in Ids : BeginDelete(r, id)
+    \/ \E r \in Requests, id \in Ids : MissingClient(r, id)
+    \/ \E r \in Requests : Write(r)
+    \/ \E r \in Requests : Apply(r)
     \/ \E r \in Requests : MutateCreate(r)
     \/ \E r \in Requests, id \in Ids : MutateUpdate(r, id)
     \/ \E r \in Requests, id \in Ids : MutateDelete(r, id)
-    \/ \E r \in Requests, id \in Ids : MissingClient(r, id)
     \/ \E r \in Requests : Snapshot(r)
-    \/ \E r \in Requests : Commit(r)
+    \/ \E r \in Requests : OldCommit(r)
     \/ \E r \in Requests : WriteFails(r)
     \/ \E r \in Requests : CommitUnacked(r)
     \/ AllDone
@@ -193,7 +302,7 @@ Spec == Init /\ [][Next]_vars
 (* The rules                                                               *)
 (***************************************************************************)
 
-\* No request is between its mutate and its backend write.
+\* No request is between its first step and its reply.
 Quiet == \A r \in Requests : pc[r] \in {"idle", "done", "failed"}
 
 \* A client whose delete returned success is gone from memory and stays gone.
