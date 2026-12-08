@@ -1,5 +1,3 @@
-//! Minimal Prometheus text-format metrics without external dependencies.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
@@ -55,8 +53,6 @@ impl Metrics {
         Self::inc(&self.denied_requests)
     }
 
-    /// Render in Prometheus exposition format. Gauges for live token counts
-    /// and readiness are passed in by the caller.
     pub fn render(
         &self,
         active_tokens: (usize, usize, usize),

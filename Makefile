@@ -1,4 +1,4 @@
-.PHONY: build test coverage clippy fmt deny release docker-image image-tar binary dev helm-lint kustomize-check cut-release
+.PHONY: comments formal build test coverage clippy fmt deny release docker-image image-tar binary dev helm-lint kustomize-check cut-release
 
 # Everything runs inside the dev container (scripts/dev.sh); no local Rust needed.
 DEV := ./scripts/dev.sh
@@ -12,6 +12,12 @@ test:
 # Per-file line coverage (cargo-llvm-cov); `make coverage HTML=1` also writes target/llvm-cov/html
 coverage:
 	$(DEV) sh scripts/coverage.sh $(if $(HTML),--html,)
+
+comments:
+	$(DEV) python3 scripts/comments.py check
+
+formal:
+	bash formal/check.sh all
 
 clippy:
 	$(DEV) sh -c "rustup component add clippy >/dev/null && cargo clippy --all-targets -- -D warnings"

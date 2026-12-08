@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# Drive a full OIDC login against a running tsidp with curl, from a device on
-# the tailnet (identity comes from your tailnet address):
-#   scripts/e2e-login.sh https://idp.<tailnet>.ts.net <client_id> <redirect_uri> [--secret S] [--token-url URL] [--scope "openid email profile"]
-# --token-url lets the code be redeemed on the cluster listener instead
-# (run from a pod: http://tsidp.tsidp.svc.cluster.local:8080/token).
-# Needs curl, openssl, base64.
 set -euo pipefail
 ISSUER="${1:?issuer url}"; CLIENT_ID="${2:?client id}"; REDIRECT="${3:?redirect uri}"; shift 3
 SECRET=""; TOKEN_URL=""; SCOPE="openid email profile"

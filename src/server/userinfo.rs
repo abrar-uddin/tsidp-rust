@@ -1,5 +1,3 @@
-//! OpenID Connect UserInfo.
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};

@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# Cut a release: bump every version string, move the CHANGELOG "Unreleased"
-# section under the new version, commit, tag, and (with --push) push the
-# commit and tag. Pushing the tag triggers .github/workflows/release.yaml,
-# which builds the binaries, the image (:X.Y.Z and :latest) and the chart, and
-# publishes the GitHub Release.
-#
-#   scripts/release.sh 0.2.0           # prepare locally, review, then: git push && git push origin v0.2.0
-#   scripts/release.sh 0.2.0 --push    # prepare and push
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION="${1:?version, e.g. 0.2.0 (no v prefix)}"
@@ -21,11 +13,9 @@ OWNER_REPO=$(git remote get-url origin | sed -E 's#.*github.com[:/]##; s#\.git$#
 sed -i -E "0,/^version = \"[0-9.]+\"/s//version = \"$VERSION\"/" Cargo.toml
 sed -i -E "s/^version: .*/version: $VERSION/; s/^appVersion: .*/appVersion: \"$VERSION\"/" charts/tsidp/Chart.yaml
 sed -i -E "s#(ghcr.io/[^/]+/tsidp-rust):[0-9.]+#\1:$VERSION#" deploy/kubernetes/base/statefulset.yaml compose.yaml
-# Cargo.lock carries the crate's own version; refresh it without touching deps.
 if command -v cargo >/dev/null 2>&1; then cargo update -p tsidp --offline -q 2>/dev/null || cargo update -p tsidp -q
 else ./scripts/dev.sh sh -c "cargo update -p tsidp --offline -q 2>/dev/null || cargo update -p tsidp -q"; fi
 
-# CHANGELOG: rename Unreleased, add a fresh Unreleased, update link refs.
 python3 - "$VERSION" "$DATE" "$OWNER_REPO" <<'EOF'
 import re, sys
 v, date, repo = sys.argv[1:4]

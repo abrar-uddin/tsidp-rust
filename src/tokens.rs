@@ -1,10 +1,3 @@
-//! In-memory store for authorization codes, access tokens and refresh tokens.
-//!
-//! Everything here is keyed by the random token string. Codes expire after
-//! `code_ttl` (the Go implementation never set an expiry and its cleanup task
-//! deleted every pending code, issue #193), access tokens after
-//! `access_token_ttl` and refresh tokens after `refresh_token_ttl`.
-
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -14,7 +7,6 @@ use crate::clients::Client;
 use crate::identity::Identity;
 use crate::util::now_unix;
 
-/// RFC 8693 §4.1 `act` claim.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ActorClaim {
     pub sub: String,
@@ -24,32 +16,22 @@ pub struct ActorClaim {
     pub act: Option<Box<ActorClaim>>,
 }
 
-/// Everything we know about a grant, shared by the code, the access token
-/// and the refresh token derived from it.
 #[derive(Debug, Clone)]
 pub struct AuthRequest {
-    /// Random id shared by every code, access token and refresh token that
-    /// descends from one authorization (RFC 6819 §5.2.2.3 refresh token
-    /// rotation with reuse detection: a replayed refresh token revokes the
-    /// whole family).
     pub family: String,
     pub client_id: String,
-    /// Snapshot of the client at authorization time (secret, auth method).
     pub client: Option<Arc<Client>>,
     pub nonce: String,
     pub redirect_uri: String,
     pub scopes: Vec<String>,
-    /// RFC 8707 resource indicators granted.
     pub resources: Vec<String>,
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
     pub identity: Arc<Identity>,
-    /// Unix seconds.
     pub valid_till: i64,
     pub issued_at: i64,
     pub not_before: i64,
     pub jti: String,
-    /// Issuer the tokens were minted with (set at issuance; empty for codes).
     pub issuer: String,
     pub is_exchanged: bool,
     pub original_client_id: String,

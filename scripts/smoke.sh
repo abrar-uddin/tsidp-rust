@@ -1,6 +1,4 @@
 #!/usr/bin/env sh
-# End-to-end smoke test against a locally built binary in --dev-identity mode.
-# Needs curl. Run inside the dev container:  ./scripts/dev.sh sh scripts/smoke.sh
 set -eu
 BIN="${BIN:-./target/debug/tsidp-server}"
 ST="$(mktemp -d)"

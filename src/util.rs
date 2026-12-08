@@ -1,10 +1,7 @@
-//! Small helpers shared across the crate: time, randomness, encoding.
-
 use base64::Engine;
 use rand::RngCore;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Current unix time in seconds.
 pub fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -12,7 +9,6 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Lower-case hex encoding.
 pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -21,31 +17,25 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// `n` random bytes from the OS CSPRNG, hex encoded (so `2n` characters).
 pub fn random_hex(n: usize) -> String {
     let mut buf = vec![0u8; n];
     rand::thread_rng().fill_bytes(&mut buf);
     hex(&buf)
 }
 
-/// A random 64-bit value.
 pub fn random_u64() -> u64 {
     rand::thread_rng().next_u64()
 }
 
-/// Base64url without padding (RFC 7515 §2).
 pub fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Constant-time string comparison. Different lengths compare unequal
-/// without leaking which byte differed.
 pub fn ct_eq(a: &str, b: &str) -> bool {
     use subtle::ConstantTimeEq;
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-/// Parse the boolean spellings people put in environment variables.
 pub fn parse_bool(s: &str) -> Result<bool, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" | "t" | "y" => Ok(true),
@@ -54,7 +44,6 @@ pub fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
-/// Split a comma separated list, trimming whitespace and dropping empties.
 pub fn split_csv(s: &str) -> Vec<String> {
     s.split(',')
         .map(|p| p.trim().to_string())
@@ -62,8 +51,6 @@ pub fn split_csv(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// Format a unix timestamp as RFC 3339 UTC (`2006-01-02T15:04:05Z`), the
-/// shape Go's `time.Time` JSON encoding produces for whole seconds.
 pub fn rfc3339(unix: i64) -> String {
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
@@ -76,8 +63,6 @@ pub fn rfc3339(unix: i64) -> String {
     )
 }
 
-/// Parse the subset of RFC 3339 we emit (and Go emits) back to unix seconds.
-/// Fractional seconds and offsets are tolerated; the offset is applied.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let s = s.trim();
     if s.len() < 20 {
@@ -110,8 +95,6 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + mi * 60 + sec - offset)
 }
 
-// Date algorithms from Howard Hinnant's "chrono-compatible low-level date
-// algorithms"; proleptic Gregorian, valid for the whole i64 range we care about.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -135,7 +118,6 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Strip a trailing dot from a DNS name (`idp.tn.ts.net.` -> `idp.tn.ts.net`).
 pub fn trim_fqdn(name: &str) -> &str {
     name.strip_suffix('.').unwrap_or(name)
 }
@@ -157,7 +139,6 @@ mod tests {
             parse_rfc3339("2026-10-14T19:34:56Z")
         );
         assert_eq!(parse_rfc3339("0001-01-01T00:00:00Z"), Some(-62_135_596_800));
-        // malformed input must not panic (multi-byte char across the slice boundary)
         assert_eq!(parse_rfc3339("2026-10-14T12:34:56é"), None);
         assert_eq!(parse_rfc3339("2026-10-14T12:34:56.é"), None);
     }

@@ -1,7 +1,4 @@
 #!/usr/bin/env sh
-# Line coverage per file with cargo-llvm-cov. Run inside the dev container:
-#   ./scripts/dev.sh sh scripts/coverage.sh            # summary table
-#   ./scripts/dev.sh sh scripts/coverage.sh --html     # also writes target/llvm-cov/html
 set -eu
 if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
   rustup component add llvm-tools-preview >/dev/null 2>&1

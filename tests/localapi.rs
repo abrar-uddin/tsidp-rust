@@ -1,4 +1,3 @@
-//! The real LocalAPI client and identity resolver against a mock tailscaled.
 #![cfg(unix)]
 
 mod support;
@@ -51,7 +50,6 @@ async fn status_whois_and_serve_config_roundtrip() {
     let err = api.whois("100.64.0.99").await.unwrap_err();
     assert_eq!(err.status(), Some(StatusCode::NOT_FOUND));
 
-    // null serve config becomes {} and carries the etag
     let (cur, etag) = api.get_serve_config().await.unwrap();
     assert!(cur.as_object().unwrap().is_empty());
     assert_eq!(etag.as_deref(), Some("\"1\""));
@@ -64,7 +62,6 @@ async fn status_whois_and_serve_config_roundtrip() {
     let (cur, etag2) = api.get_serve_config().await.unwrap();
     assert_eq!(cur["TCP"]["443"]["HTTPS"], true);
     assert_eq!(etag2.as_deref(), Some("\"2\""));
-    // stale etag is rejected by tailscaled
     let err = api.set_serve_config(&json!({}), "\"1\"").await.unwrap_err();
     assert_eq!(err.status(), Some(StatusCode::PRECONDITION_FAILED));
 }
@@ -150,7 +147,6 @@ async fn link_loop_derives_issuer_and_writes_serve_config() {
         .clone();
     assert_eq!(if_match.as_deref(), Some("\"1\""));
 
-    // Second pass is idempotent: no further write.
     assert!(poll_link_once(&state).await);
     let writes = mock
         .state
@@ -161,7 +157,6 @@ async fn link_loop_derives_issuer_and_writes_serve_config() {
         .count();
     assert_eq!(writes, 1);
 
-    // readyz on the admin router reflects it
     let resp = admin_router(state.clone())
         .oneshot(
             axum::http::Request::builder()
@@ -190,7 +185,6 @@ async fn link_loop_handles_not_running_funnel_and_denied_writes() {
     assert!(state.issuer().is_none());
     assert!(!state.link.read().running);
 
-    // Node logs in; the issuer now includes the non-default port and funnel is allowed.
     mock.set_backend_state("Running");
     assert!(poll_link_once(&state).await);
     assert_eq!(state.issuer().unwrap().url, "https://idp.tn.ts.net:8443");
@@ -198,7 +192,6 @@ async fn link_loop_handles_not_running_funnel_and_denied_writes() {
     assert_eq!(serve["AllowFunnel"]["idp.tn.ts.net:8443"], true);
     assert_eq!(serve["TCP"]["8443"]["HTTPS"], true);
 
-    // A read-only LocalAPI (403) is recorded, not fatal, and retried next pass.
     let mock2 = MockLocalApi::start().await;
     mock2.state.lock().serve_write_status = 403;
     let state2 = state_for(cfg_for(&mock2)).await;
@@ -212,7 +205,6 @@ async fn link_loop_handles_not_running_funnel_and_denied_writes() {
     ensure_serve_config(&state2).await;
     assert!(state2.link.read().serve_config.clone().unwrap().is_ok());
 
-    // Explicit issuer override and configure_serve=false: nothing is written.
     let mock3 = MockLocalApi::start().await;
     let mut cfg3 = cfg_for(&mock3);
     cfg3.issuer_url = Some("https://sso.example.com/".into());
@@ -240,14 +232,12 @@ async fn link_loop_records_unreachable_tailscaled_and_missing_dns() {
     );
     assert!(link.last_ok.is_none());
 
-    // Running but no DNS name (MagicDNS off): not ready, clear state.
     let mock2 = MockLocalApi::start().await;
     mock2.state.lock().status["Self"]["DNSName"] = json!("");
     let state2 = state_for(cfg_for(&mock2)).await;
     assert!(!poll_link_once(&state2).await);
     assert!(state2.issuer().is_none());
     assert!(state2.link.read().running);
-    // discovery is 503 until the issuer is known
     let resp = tailnet_router(state2.clone())
         .oneshot(
             tailnet_req("GET", "/.well-known/openid-configuration")
@@ -276,7 +266,6 @@ async fn end_to_end_identity_through_real_whois() {
     state.clients.insert(client.clone()).await.unwrap();
     let app = tailnet_router(state.clone());
 
-    // admin UI allowed by the grant delivered through whois
     let resp = app
         .clone()
         .oneshot(tailnet_req("GET", "/").body(Body::empty()).unwrap())
@@ -284,7 +273,6 @@ async fn end_to_end_identity_through_real_whois() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // authorize -> token with the real identity
     let uri = format!(
         "/authorize?client_id={}&redirect_uri=https%3A%2F%2Fapp%2Fcb&scope=openid%20email%20profile",
         client.id
@@ -328,7 +316,6 @@ async fn end_to_end_identity_through_real_whois() {
     assert_eq!(ui["picture"], "https://pic/x.png");
     assert!(ui.get("team").is_none(), "includeInUserInfo was not set");
 
-    // an unknown peer is refused; a whois backend failure is a 500 on authorize
     let resp = app
         .clone()
         .oneshot(

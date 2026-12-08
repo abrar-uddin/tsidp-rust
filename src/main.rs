@@ -39,7 +39,6 @@ async fn main() {
     }
 }
 
-/// Minimal HTTP GET of /readyz for use as a container health check.
 async fn check_ready(admin_listen: &str) -> i32 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = admin_listen

@@ -1,10 +1,3 @@
-//! State in a Kubernetes Secret, so a deployment needs no PersistentVolume.
-//!
-//! Uses the in-cluster service account: the API server address comes from
-//! `KUBERNETES_SERVICE_HOST`/`_PORT`, the bearer token and CA from the
-//! projected service account volume. The token file is re-read on every call
-//! because Kubernetes rotates bound tokens.
-
 use async_trait::async_trait;
 use base64::Engine;
 use serde_json::{Value, json};
@@ -24,10 +17,6 @@ pub struct KubeSecretStore {
 }
 
 impl KubeSecretStore {
-    /// Build from the in-cluster environment. `namespace` falls back to the
-    /// service account's namespace. `TSIDP_KUBE_API_URL` overrides the API
-    /// server address (e.g. `http://127.0.0.1:8001` behind `kubectl proxy`),
-    /// and `TSIDP_KUBE_SA_DIR` the service account directory.
     pub fn from_env(name: &str, namespace: Option<String>) -> anyhow::Result<Self> {
         let api_base = match std::env::var("TSIDP_KUBE_API_URL") {
             Ok(u) if !u.is_empty() => u,
@@ -51,8 +40,6 @@ impl KubeSecretStore {
         Self::new(&api_base, &sa, name, namespace)
     }
 
-    /// Build against an explicit API server and service account directory
-    /// (`token`, `namespace`, and `ca.crt` for https endpoints).
     pub fn new(
         api_base: &str,
         sa_dir: &Path,

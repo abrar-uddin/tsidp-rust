@@ -1,9 +1,3 @@
-//! A tiny HTTP/1 client for tailscaled's LocalAPI over its unix socket.
-//!
-//! Each call opens a fresh connection; LocalAPI traffic is light (a whois per
-//! identity-bearing request) and this keeps the client trivially robust to
-//! tailscaled restarts.
-
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HOST, HeaderName, HeaderValue};
@@ -14,8 +8,6 @@ use std::time::Duration;
 
 use super::types::{Status, WhoIsResponse};
 
-/// Capability version advertised in the `Tailscale-Cap` header. tailscaled uses
-/// it to shape responses for older clients; any recent value works.
 const TAILSCALE_CAP: &str = "125";
 
 #[derive(Debug, thiserror::Error)]
@@ -169,22 +161,18 @@ impl LocalApi {
         })
     }
 
-    /// `GET /localapi/v0/status?peers=false`
     pub async fn status(&self) -> Result<Status, LocalApiError> {
         let path = "/localapi/v0/status?peers=false";
         let r = self.get_ok(path).await?;
         Self::decode(path, &r.body)
     }
 
-    /// `GET /localapi/v0/whois?addr=<ip or ip:port>`
     pub async fn whois(&self, addr: &str) -> Result<WhoIsResponse, LocalApiError> {
         let path = format!("/localapi/v0/whois?addr={}", urlencode(addr));
         let r = self.get_ok(&path).await?;
         Self::decode(&path, &r.body)
     }
 
-    /// `GET /localapi/v0/serve-config` -> (config, etag). A never-configured
-    /// node returns JSON `null`, which is normalised to an empty object.
     pub async fn get_serve_config(&self) -> Result<(Value, Option<String>), LocalApiError> {
         let path = "/localapi/v0/serve-config";
         let r = self.get_ok(path).await?;
@@ -200,7 +188,6 @@ impl LocalApi {
         Ok((v, etag))
     }
 
-    /// `POST /localapi/v0/serve-config` with `If-Match: <etag>`.
     pub async fn set_serve_config(&self, cfg: &Value, etag: &str) -> Result<(), LocalApiError> {
         let path = "/localapi/v0/serve-config";
         let if_match = HeaderValue::from_str(etag).map_err(|e| {
@@ -228,11 +215,6 @@ fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// Compute the desired serve configuration for tsidp given the current one.
-/// Returns `None` when nothing needs to change.
-///
-/// The result: HTTPS on `public_port`, proxied to `http://127.0.0.1:<local_port>`
-/// for host `fqdn`, with Funnel allowed or disallowed for that host:port.
 pub fn desired_serve_config(
     current: &Value,
     fqdn: &str,
@@ -303,7 +285,6 @@ mod tests {
             "http://127.0.0.1:8443"
         );
         assert!(next.get("AllowFunnel").is_none());
-        // idempotent
         assert!(desired_serve_config(&next, "idp.tn.ts.net", 443, 8443, false).is_none());
     }
 

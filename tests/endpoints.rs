@@ -1,6 +1,3 @@
-//! Edge cases per endpoint: admin UI forms, the /clients API, registration
-//! validation, token grants, CSRF, the admin router.
-
 mod support;
 
 use axum::body::Body;
@@ -82,7 +79,6 @@ async fn admin_router_endpoints() {
     let body = body_json(resp).await;
     assert_eq!(body["ready"], true);
     assert_eq!(body["tailscaled"]["reachable"], true);
-    // the unauthenticated readiness body must not describe the deployment
     for leaky in ["state_backend", "clients"] {
         assert!(body.get(leaky).is_none(), "{leaky} leaked: {body}");
     }
@@ -108,7 +104,6 @@ async fn admin_router_endpoints() {
     assert!(text.contains("tsidp_active_tokens{kind=\"code\"} 0\n"));
     assert!(text.contains("tsidp_build_info{version=\""));
 
-    // Not ready when no issuer is known.
     let st2 = test_state(Config::for_tests(), None).await;
     *st2.issuer.write() = None;
     let resp = admin_router(st2).oneshot(get("/readyz")).await.unwrap();
@@ -157,7 +152,6 @@ async fn ui_edit_update_regenerate_delete_and_validation() {
         html.contains("Edit OIDC Client") && html.contains(&c.id) && html.contains("Confidential")
     );
 
-    // validation: empty / dangerous URIs
     let resp = app
         .clone()
         .oneshot(form_req("POST", &edit, "name=x&redirect_uris="))
@@ -195,7 +189,6 @@ async fn ui_edit_update_regenerate_delete_and_validation() {
         .unwrap();
     assert!(body_text(resp).await.contains("Invalid redirect URI"));
 
-    // update
     let resp = app
         .clone()
         .oneshot(form_req(
@@ -217,7 +210,6 @@ async fn ui_edit_update_regenerate_delete_and_validation() {
         vec!["https://a/cb".to_string(), "https://b/cb".to_string()]
     );
 
-    // regenerate secret shows it once and rotates it
     let resp = app
         .clone()
         .oneshot(form_req("POST", &edit, "action=regenerate_secret"))
@@ -229,7 +221,6 @@ async fn ui_edit_update_regenerate_delete_and_validation() {
     assert_ne!(rotated.secret, c.secret);
     assert!(html.contains(&rotated.secret));
 
-    // public client via the UI shows no secret
     let resp = app
         .clone()
         .oneshot(form_req(
@@ -243,7 +234,6 @@ async fn ui_edit_update_regenerate_delete_and_validation() {
     assert!(html.contains("Public client created"));
     assert!(!html.contains("Client Secret"));
 
-    // delete redirects to the list; unknown id is 404; bad method is 405
     let resp = app
         .clone()
         .oneshot(form_req("POST", &edit, "action=delete"))
@@ -264,7 +254,6 @@ async fn ui_edit_update_regenerate_delete_and_validation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    // UI is never served over funnel
     let resp = app
         .oneshot(
             tailnet_req("GET", "/")
@@ -319,7 +308,6 @@ async fn clients_api_get_rotate_json_create_and_errors() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    // rotating the secret of a public client makes it confidential
     let resp = app
         .clone()
         .oneshot(
@@ -346,7 +334,6 @@ async fn clients_api_get_rotate_json_create_and_errors() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // JSON create with multiple URIs
     let resp = app
         .clone()
         .oneshot(
@@ -363,7 +350,6 @@ async fn clients_api_get_rotate_json_create_and_errors() {
     assert_eq!(body["redirect_uris"].as_array().unwrap().len(), 2);
     assert!(body.get("client_secret").is_none());
 
-    // validation errors
     for (ct, b) in [
         ("application/json", "{not json"),
         ("application/json", r#"{"name":"x","redirect_uri":""}"#),
@@ -390,7 +376,6 @@ async fn clients_api_get_rotate_json_create_and_errors() {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{b}");
     }
 
-    // /clients without trailing slash and over funnel
     let resp = app
         .clone()
         .oneshot(tailnet_req("GET", "/clients").body(Body::empty()).unwrap())
@@ -438,7 +423,6 @@ async fn registration_validation_and_grant() {
         .unwrap();
     assert_eq!(body_json(resp).await["error"], "invalid_redirect_uri");
 
-    // full metadata is echoed with RFC 7591 extras
     let resp = app
         .clone()
         .oneshot(reg(
@@ -460,7 +444,6 @@ async fn registration_validation_and_grant() {
     );
     assert!(body.get("redirect_uri").is_none());
 
-    // By default /register has no CORS: a preflight gets nothing useful back.
     let preflight = || {
         tailnet_req("OPTIONS", "/register")
             .header("origin", "http://localhost:6274")
@@ -471,7 +454,6 @@ async fn registration_validation_and_grant() {
     let resp = app.clone().oneshot(preflight()).await.unwrap();
     assert!(resp.headers().get("access-control-allow-origin").is_none());
 
-    // With --allow-cross-origin-dcr the CORS layer answers the preflight.
     let mut cfg = Config::for_tests();
     cfg.allow_cross_origin_dcr = true;
     let open = tailnet_router(test_state(cfg, None).await);
@@ -479,7 +461,6 @@ async fn registration_validation_and_grant() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()["access-control-allow-origin"], "*");
 
-    // without allow_dcr the grant check fails
     let mut id = Identity::dev("bob@example.com");
     id.cap_rules = vec![serde_json::from_value(json!({"allow_admin_ui": true})).unwrap()];
     let st2 = test_state(Config::for_tests(), Some(id)).await;
@@ -566,7 +547,6 @@ async fn authorize_error_cases() {
         )
     );
 
-    // `plain` is refused outright, also when it is the implied default
     let (e, _) = redirected(&format!("&code_challenge={}", "a".repeat(43))).await;
     assert_eq!(e, "invalid_request");
     let (e, d) = redirected(&format!(
@@ -577,7 +557,6 @@ async fn authorize_error_cases() {
     assert_eq!(e, "invalid_request");
     assert!(d.contains("only S256"), "{d}");
 
-    // an S256 PKCE challenge is accepted for confidential clients and verified at /token
     let verifier = "a".repeat(43);
     let challenge =
         tsidp::util::b64url(&<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
@@ -598,7 +577,6 @@ async fn authorize_error_cases() {
     let (status, _) = token_form(&app, &c, format!("grant_type=authorization_code&code={code}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&code_verifier={verifier}")).await;
     assert_eq!(status, StatusCode::OK);
 
-    // extra scopes are accepted when configured
     let mut cfg = Config::for_tests();
     cfg.extra_scopes = "mcp:tools, groups".into();
     let st2 = test_state(cfg, None).await;
@@ -624,7 +602,6 @@ async fn token_grant_edge_cases() {
         (StatusCode::BAD_REQUEST, "code is required")
     );
 
-    // redirect_uri mismatch at the token endpoint
     let code = get_code(&app, &c, "").await;
     let (_, body) = token_form(
         &app,
@@ -634,7 +611,6 @@ async fn token_grant_edge_cases() {
     .await;
     assert_eq!(body["error_description"], "redirect_uri mismatch");
 
-    // wrong secret / missing credentials / mismatched id
     let code = get_code(&app, &c, "").await;
     let bad = Client {
         secret: "nope".into(),
@@ -681,8 +657,6 @@ async fn token_grant_edge_cases() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // resource indicators are checked against the grant (the dev identity
-    // allows "*", so use a user with a narrow grant)
     let mut narrow = Identity::dev("dana@example.com");
     narrow.cap_rules = vec![
         serde_json::from_value(json!({"users": ["*"], "resources": ["https://api.example.com"]}))
@@ -731,7 +705,6 @@ async fn token_grant_edge_cases() {
     assert_eq!(status, StatusCode::OK);
     let rtn = body2["refresh_token"].as_str().unwrap().to_string();
     let _ = body;
-    // refresh may not widen resources beyond the original grant
     let (status, body) = token_form(
         &appn,
         &cn,
@@ -746,7 +719,6 @@ async fn token_grant_edge_cases() {
             .contains("resource")
     );
 
-    // refresh: missing token, wrong client, scope narrowing, scope escalation, resource not in grant
     let (status, body) = token_form(&app, &c, "grant_type=refresh_token".into()).await;
     assert_eq!(
         (status, body["error_description"].as_str().unwrap()),
@@ -767,7 +739,6 @@ async fn token_grant_edge_cases() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // the failed attempt consumed it (single use); presenting it again is a replay
     let (status, body) = token_form(
         &app,
         &c,
@@ -830,7 +801,6 @@ async fn token_grant_edge_cases() {
         "a refresh can not add a resource that the first grant did not have"
     );
 
-    // introspection: missing token, unknown token, expired-by-config token
     let resp = app
         .clone()
         .oneshot(
@@ -855,7 +825,6 @@ async fn token_grant_edge_cases() {
         .unwrap();
     assert_eq!(body_json(resp).await, json!({"active": false}));
 
-    // userinfo with an expired token and a token minted with a 0s ttl
     let mut cfg = Config::for_tests();
     cfg.access_token_ttl = 0;
     let st3 = test_state(cfg, None).await;
@@ -955,7 +924,6 @@ async fn token_exchange_errors_and_delegation() {
         assert_eq!(resp["error_description"], want, "{body}");
     }
 
-    // delegation: the act claim chains
     let (status, body) = token_form(
         &app,
         &c,
@@ -998,7 +966,6 @@ async fn token_exchange_errors_and_delegation() {
     assert_eq!(intro["act"]["sub"], "userid:1");
     assert_eq!(intro["act"]["act"]["sub"], "userid:1");
 
-    // Unauthenticated exchanger
     let resp = app
         .clone()
         .oneshot(
@@ -1014,7 +981,6 @@ async fn token_exchange_errors_and_delegation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // Audience not granted: user rules without a match
     let mut id = Identity::dev("carol@example.com");
     id.cap_rules = vec![
         serde_json::from_value(json!({"users": ["someone@else"], "resources": ["*"]})).unwrap(),
@@ -1044,7 +1010,6 @@ async fn token_exchange_errors_and_delegation() {
         (StatusCode::FORBIDDEN, "access_denied")
     );
 
-    // STS disabled
     let st3 = state().await;
     let c3 = add_client(&st3, false).await;
     let (status, body) = token_form(
@@ -1105,7 +1070,6 @@ async fn csrf_origin_fallback_and_cluster_discovery() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    // no fetch metadata and no origin (curl): allowed
     let resp = app
         .clone()
         .oneshot(
@@ -1117,7 +1081,6 @@ async fn csrf_origin_fallback_and_cluster_discovery() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    // security headers on every response
     assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
 
     let resp = app

@@ -1,5 +1,3 @@
-// Admin UI behaviour. Served from /ui.js so the page can carry a strict
-// Content-Security-Policy with no inline script or event handlers.
 (function () {
   'use strict';
 

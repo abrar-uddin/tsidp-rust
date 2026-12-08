@@ -1,9 +1,3 @@
-//! Who is on the other end of this request, and which listener did it come in
-//! on? Identity is only ever trusted on the tailnet listener, where the only
-//! thing that can reach us is the local `tailscale serve` proxy, which sets
-//! `X-Forwarded-For` to the peer's tailnet address and marks Funnel traffic
-//! with `Tailscale-Funnel-Request`.
-
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
@@ -17,7 +11,6 @@ use crate::identity::{Identity, ResolveError};
 #[derive(Debug, Clone)]
 pub struct Caller {
     pub listener: Listener,
-    /// Peer address reported by tailscaled (last X-Forwarded-For value).
     pub remote_addr: Option<String>,
     pub is_funnel: bool,
 }
@@ -38,15 +31,11 @@ impl Caller {
         }
     }
 
-    /// True when the request hit the tailnet listener directly (no proxy),
-    /// i.e. from inside the pod or a developer's shell.
     pub fn is_direct(&self) -> bool {
         self.listener == Listener::Tailnet && self.remote_addr.is_none() && !self.is_funnel
     }
 }
 
-/// tailscaled is always the last proxy, so the last X-Forwarded-For header
-/// (and the last element inside it) is the trustworthy one.
 pub fn last_forwarded_for(headers: &HeaderMap) -> Option<String> {
     let last = headers.get_all("x-forwarded-for").iter().next_back()?;
     let s = last.to_str().ok()?;
@@ -73,7 +62,6 @@ impl FromRequestParts<Arc<AppState>> for Caller {
 }
 
 impl AppState {
-    /// Resolve the caller's tailnet identity, or explain why that is impossible.
     pub async fn identify(&self, caller: &Caller) -> Result<Arc<Identity>, OAuthError> {
         if caller.is_funnel {
             self.metrics.denied();
@@ -122,10 +110,6 @@ impl AppState {
         }
     }
 
-    /// Re-resolve a previously captured identity before honouring a refresh
-    /// token: the node must still be on the tailnet and still belong to the
-    /// same subject, and the returned identity carries the *current*
-    /// capability grant rather than the one snapshotted at authorization.
     pub async fn revalidate(&self, snapshot: &Identity) -> Result<Arc<Identity>, OAuthError> {
         let Some(addr) = snapshot
             .addresses
@@ -169,7 +153,6 @@ impl AppState {
         }
     }
 
-    /// Identity plus the accumulated capability grant.
     pub async fn identify_with_access(
         &self,
         caller: &Caller,

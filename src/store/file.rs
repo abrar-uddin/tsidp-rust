@@ -1,6 +1,3 @@
-//! File-backed state in a directory, written atomically (temp file + rename)
-//! with mode 0600.
-
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 
@@ -114,7 +111,6 @@ async fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 fn current_uid() -> String {
     #[cfg(unix)]
     {
-        // Read from /proc to avoid a libc dependency; fine on Linux.
         if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
             for line in s.lines() {
                 if let Some(rest) = line.strip_prefix("Uid:") {
@@ -163,7 +159,6 @@ mod more_tests {
         assert!(nested.is_dir());
         assert!(s.describe().ends_with("a/b/c"));
 
-        // A regular file where the directory should be.
         let file = dir.path().join("plain");
         std::fs::write(&file, "x").unwrap();
         let bad = FileStore::new(&file);
@@ -173,7 +168,6 @@ mod more_tests {
             "{err}"
         );
         assert!(bad.put("k", b"v").await.is_err());
-        // get on an unreadable path (a directory named like the key) is an error, not None
         let s2 = FileStore::new(dir.path());
         std::fs::create_dir(dir.path().join("dirkey")).unwrap();
         assert!(s2.get("dirkey").await.is_err());

@@ -1,5 +1,3 @@
-//! Shared test helpers: request builders, a mock tailscaled LocalAPI served
-//! over a unix socket, and a mock Kubernetes API over HTTP.
 #![allow(dead_code)]
 
 use axum::body::{Body, to_bytes};
@@ -57,7 +55,6 @@ pub fn basic(id: &str, secret: &str) -> String {
     )
 }
 
-/// A realistic WhoIs answer for `login` on an untagged node.
 pub fn whois_json(login: &str, caps: Value) -> Value {
     json!({
         "Node": {
@@ -73,20 +70,16 @@ pub fn whois_json(login: &str, caps: Value) -> Value {
 pub struct MockState {
     pub status: Value,
     pub whois: HashMap<String, Value>,
-    /// Force every whois to this HTTP status.
     pub whois_error: Option<u16>,
     pub serve: Value,
     pub etag: u64,
-    /// Status to answer serve-config writes with (200 = accept).
     pub serve_write_status: u16,
     pub omit_etag: bool,
-    /// (method, path, if-match header) of every request seen.
     pub requests: Vec<(String, String, Option<String>)>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
 
-/// A fake tailscaled LocalAPI listening on a unix socket in a temp dir.
 pub struct MockLocalApi {
     pub socket: PathBuf,
     pub state: Shared,
@@ -195,8 +188,6 @@ async fn mock_set_serve(State(s): State<Shared>, headers: HeaderMap, body: Strin
     StatusCode::OK.into_response()
 }
 
-/// A fake Kubernetes API server (secrets only) over plain HTTP, plus a fake
-/// service account directory.
 pub struct MockKubeApi {
     pub url: String,
     pub sa_dir: PathBuf,

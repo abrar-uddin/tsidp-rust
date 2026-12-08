@@ -1,9 +1,3 @@
-//! RS256 signing key management.
-//!
-//! The on-disk format is identical to the Go tsidp's `oidc-key.json`:
-//! `{"kid": <u64>, "key": "-----BEGIN RSA PRIVATE KEY-----..."}` so a
-//! migrated deployment keeps its JWKS and existing tokens stay verifiable.
-
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, LineEnding};
 use rsa::RsaPrivateKey;
@@ -73,7 +67,6 @@ impl SigningKey {
         self.kid.to_string()
     }
 
-    /// The public JWK for the JWKS endpoint.
     pub fn jwk(&self) -> Value {
         json!({
             "use": "sig",
@@ -85,13 +78,10 @@ impl SigningKey {
         })
     }
 
-    /// Base64url modulus and exponent, handy for building a `DecodingKey` in tests.
     pub fn public_components(&self) -> (&str, &str) {
         (&self.n_b64, &self.e_b64)
     }
 
-    /// Sign a claim set as a compact JWS. `typ` is `JWT` for ID tokens and
-    /// `at+jwt` (RFC 9068) for JWT access tokens.
     pub fn sign(&self, claims: &Map<String, Value>, typ: &str) -> anyhow::Result<String> {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(self.kid_string());
@@ -132,7 +122,6 @@ mod tests {
 
     #[test]
     fn reads_go_format() {
-        // A Go-written file: kid as a JSON number and a PKCS#1 PEM.
         let k = SigningKey::generate().unwrap();
         let v: Value = serde_json::from_slice(&k.to_json().unwrap()).unwrap();
         assert!(v["kid"].is_u64());

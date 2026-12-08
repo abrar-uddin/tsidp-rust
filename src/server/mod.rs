@@ -1,6 +1,3 @@
-//! HTTP server: shared state, routers for the three listeners, startup and
-//! the background task that keeps the tailscaled link healthy.
-
 pub mod admin;
 pub mod authorize;
 pub mod caller;
@@ -36,8 +33,6 @@ use error::OAuthError;
 
 pub const KEY_FILE: &str = "oidc-key.json";
 
-/// Which listener a request arrived on. Only the tailnet listener sits
-/// behind `tailscale serve`, so only there are identity headers meaningful.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listener {
     Tailnet,
@@ -46,9 +41,7 @@ pub enum Listener {
 
 #[derive(Debug, Clone)]
 pub struct Issuer {
-    /// `https://idp.tn.ts.net` (no trailing slash; port only when not 443).
     pub url: String,
-    /// `idp.tn.ts.net`
     pub host: String,
 }
 
@@ -79,15 +72,12 @@ impl Issuer {
     }
 }
 
-/// Last known state of the tailscaled link, for readiness.
 #[derive(Debug, Clone, Default)]
 pub struct LinkStatus {
     pub running: bool,
     pub version: String,
     pub last_ok: Option<i64>,
     pub last_error: Option<String>,
-    /// `Some(Ok)` once serve config is in place, `Some(Err)` when it could not
-    /// be written (e.g. read-only LocalAPI), `None` if not attempted.
     pub serve_config: Option<Result<String, String>>,
 }
 
@@ -100,9 +90,7 @@ pub struct AppState {
     pub tokens: TokenStore,
     pub key: SigningKey,
     pub issuer: RwLock<Option<Issuer>>,
-    /// Base URL advertised to cluster-listener callers (`--cluster-public-url`).
     pub cluster_public: Option<Issuer>,
-    /// Second issuer used on the cluster listener (`--cluster-issuer-url`).
     pub cluster_issuer: Option<Issuer>,
     pub link: RwLock<LinkStatus>,
     pub metrics: Metrics,
@@ -110,8 +98,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Wire everything up: state backend, identity resolver, signing key and
-    /// client registry. Fails fast on an unwritable backend (issues #113/#114).
     pub async fn build(cfg: Config) -> anyhow::Result<Arc<AppState>> {
         let store: Arc<dyn StateStore> = match cfg.state_backend {
             StateBackend::File => Arc::new(FileStore::new(cfg.state_dir_or_cwd())),
@@ -217,10 +203,6 @@ impl AppState {
         self.issuer().ok_or_else(OAuthError::not_ready)
     }
 
-    /// The issuer tokens minted for this caller carry, and the `issuer` value
-    /// in the discovery document served to it: the tailnet issuer, unless the
-    /// request came in on the cluster listener and `--cluster-issuer-url` is
-    /// set.
     pub fn issuer_for(&self, caller: &caller::Caller) -> Result<Issuer, OAuthError> {
         if caller.listener == Listener::Cluster {
             if let Some(ci) = &self.cluster_issuer {
@@ -230,12 +212,6 @@ impl AppState {
         self.require_issuer()
     }
 
-    /// Base URL for the server-to-server endpoints (token, userinfo,
-    /// introspection, jwks) advertised to a caller. Tailnet callers get the
-    /// tailnet issuer. Cluster callers get `--cluster-public-url`, else
-    /// `--cluster-issuer-url`, else `http://<Host header>` (only ever echoed
-    /// back to the same caller, so no header is trusted for anything else),
-    /// and finally the tailnet issuer when no Host header was sent.
     pub fn endpoint_base(
         &self,
         caller: &caller::Caller,
@@ -268,7 +244,6 @@ impl AppState {
         self.issuer().is_some() && (self.cfg.dev_identity.is_some() || link.running)
     }
 
-    /// Domain used to make `user@github` / `user@passkey` look like an email.
     pub fn email_domain(&self) -> String {
         self.cfg
             .email_domain
@@ -277,7 +252,6 @@ impl AppState {
             .unwrap_or_else(|| "tsidp.invalid".to_string())
     }
 
-    /// `user@github` -> `user@github.<email domain>`; real emails untouched.
     pub fn realish_email(&self, login: &str) -> String {
         if login.ends_with("@github") || login.ends_with("@passkey") {
             format!("{login}.{}", self.email_domain())
@@ -295,8 +269,6 @@ fn permissive_cors() -> CorsLayer {
         .max_age(Duration::from_secs(3600))
 }
 
-/// Endpoints that only need a bearer token or client credentials. Served on
-/// both listeners.
 fn public_routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -330,7 +302,6 @@ async fn count_errors(
     resp
 }
 
-/// The full server, reachable only through `tailscale serve`.
 pub fn tailnet_router(state: Arc<AppState>) -> Router {
     let admin = Router::new()
         .route("/", get(ui::list))
@@ -346,11 +317,6 @@ pub fn tailnet_router(state: Arc<AppState>) -> Router {
         )
         .layer(middleware::from_fn_with_state(state.clone(), csrf::protect));
 
-    // Dynamic client registration is an identity-bearing endpoint: a browser
-    // page can call it with the visiting user's ambient tailnet identity. By
-    // default it gets the same Fetch Metadata CSRF gate as the admin API
-    // (non-browser callers are unaffected); --allow-cross-origin-dcr swaps
-    // that for permissive CORS, which browser-based MCP clients need.
     let register = if state.cfg.allow_cross_origin_dcr {
         post(registration::register).layer(permissive_cors())
     } else {
@@ -370,7 +336,6 @@ pub fn tailnet_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Only the identity-free endpoints, for a Kubernetes Service.
 pub fn cluster_router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(public_routes(state.clone()))
@@ -398,14 +363,11 @@ async fn security_headers(req: Request<axum::body::Body>, next: middleware::Next
         .or_insert(HeaderValue::from_static("DENY"));
     h.entry("referrer-policy")
         .or_insert(HeaderValue::from_static("no-referrer"));
-    // Harmless on JSON responses; on the admin UI it blocks inline script
-    // and framing even if an escaping bug slips through again.
     h.entry("content-security-policy")
         .or_insert(HeaderValue::from_static(ui::CSP));
     resp
 }
 
-/// Bind all listeners, run background tasks, and serve until SIGTERM/SIGINT.
 pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
     let shutdown = shutdown_signal();
     let (tx, rx) = tokio::sync::watch::channel(false);
@@ -521,7 +483,6 @@ pub async fn load_or_create_key(store: &dyn StateStore) -> anyhow::Result<Signin
     Ok(k)
 }
 
-/// Keep the tailscaled link healthy until shutdown.
 async fn link_task(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<bool>) {
     let started = std::time::Instant::now();
     loop {
@@ -544,9 +505,6 @@ async fn link_task(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<
     }
 }
 
-/// One pass of the link loop: poll tailscaled, derive the issuer from the
-/// node's DNS name once it is Running, write the serve config, and update
-/// readiness. Returns `AppState::ready()`.
 pub async fn poll_link_once(state: &AppState) -> bool {
     match state.resolver.status().await {
         Ok(st) => {
@@ -593,8 +551,6 @@ pub async fn poll_link_once(state: &AppState) -> bool {
     state.ready()
 }
 
-/// Install the `tailscale serve` proxy config through LocalAPI (once per
-/// process; retried while it keeps failing).
 pub async fn ensure_serve_config(state: &AppState) {
     if !state.cfg.configure_serve {
         return;
@@ -680,7 +636,6 @@ async fn shutdown_signal() {
     }
 }
 
-/// Build a state for tests with an in-memory store and the dev identity.
 pub async fn test_state(mut cfg: Config, identity: Option<Identity>) -> Arc<AppState> {
     cfg.dev_identity
         .get_or_insert_with(|| "alice@example.com".to_string());
@@ -688,7 +643,6 @@ pub async fn test_state(mut cfg: Config, identity: Option<Identity>) -> Arc<AppS
         .await
         .expect("test state");
     if let Some(id) = identity {
-        // Swap in a custom identity by rebuilding the resolver.
         let s = Arc::try_unwrap(state).ok().expect("unshared");
         let AppState {
             cfg,
@@ -817,8 +771,6 @@ mod tests {
 
     #[tokio::test]
     async fn run_binds_all_listeners_and_stops() {
-        // `run` listens for signals, so exercise its pieces: binding each
-        // router on an ephemeral port and serving one request.
         let st = test_state(Config::for_tests(), None).await;
         for router in [
             tailnet_router(st.clone()),

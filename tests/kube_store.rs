@@ -1,5 +1,3 @@
-//! The Kubernetes Secret state backend against a mock API server.
-
 mod support;
 
 use support::MockKubeApi;
@@ -63,16 +61,13 @@ async fn api_errors_surface() {
     let err = store.check_writable().await.unwrap_err();
     assert!(err.to_string().contains("403"), "{err}");
 
-    // A bad token is rejected by the API server.
     std::fs::write(api.sa_dir.join("token"), "wrong").unwrap();
     let err = store.get("x").await.unwrap_err();
     assert!(err.to_string().contains("401"), "{err}");
 
-    // Missing namespace file without an override.
     let dir = tempfile::tempdir().unwrap();
     let err = KubeSecretStore::new(&api.url, dir.path(), "s", None).unwrap_err();
     assert!(err.to_string().contains("namespace"), "{err}");
-    // https endpoint needs a CA
     let err = KubeSecretStore::new("https://10.0.0.1:443", dir.path(), "s", Some("ns".into()))
         .unwrap_err();
     assert!(err.to_string().contains("CA"), "{err}");

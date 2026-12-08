@@ -1,7 +1,3 @@
-//! RFC 7591 dynamic client registration and the JSON `/clients` API used by
-//! automation (and the Kubernetes operator pattern: register a client, drop
-//! the credentials into a Secret).
-
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -177,9 +173,6 @@ pub async fn clients_list(
     Ok(Json(list).into_response())
 }
 
-/// `POST /clients/new` with form fields `name`, `redirect_uri` (one per line)
-/// and optional `public=1`, or the same as JSON. Returns the client including
-/// its secret: the only time it is ever shown.
 pub async fn clients_new(
     State(state): State<Arc<AppState>>,
     caller: Caller,
@@ -265,7 +258,6 @@ pub async fn client_by_id(
     }
 }
 
-/// `POST /clients/{id}/secret` rotates the secret of a confidential client.
 pub async fn client_rotate_secret(
     State(state): State<Arc<AppState>>,
     caller: Caller,

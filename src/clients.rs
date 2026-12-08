@@ -1,6 +1,3 @@
-//! Registered OAuth/OIDC clients ("funnel clients" in the Go code) and the
-//! registry that keeps them in memory and persisted.
-
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,8 +12,6 @@ pub const AUTH_METHOD_NONE: &str = "none";
 pub const AUTH_METHOD_BASIC: &str = "client_secret_basic";
 pub const AUTH_METHOD_POST: &str = "client_secret_post";
 
-/// Serialised exactly like the Go `FunnelClient` so state files are portable
-/// in both directions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Client {
     #[serde(rename = "client_id")]
@@ -53,10 +48,8 @@ pub struct Client {
     pub application_type: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamically_registered: bool,
-    /// RFC 3339; Go writes `0001-01-01T00:00:00Z` for unknown.
     #[serde(default = "zero_time")]
     pub created_at: String,
-    /// Legacy single redirect URI kept for files read by older Go versions.
     #[serde(rename = "redirect_uri", default)]
     pub legacy_redirect_uri: String,
 }
@@ -96,7 +89,6 @@ impl Client {
         }
     }
 
-    /// A public client authenticates with PKCE only (RFC 7636, OAuth 2.1).
     pub fn is_public(&self) -> bool {
         self.token_endpoint_auth_method == AUTH_METHOD_NONE || self.secret.is_empty()
     }
@@ -105,15 +97,12 @@ impl Client {
         !self.secret.is_empty()
     }
 
-    /// Copy without the secret, for API responses.
     pub fn redacted(&self) -> Client {
         let mut c = self.clone();
         c.secret.clear();
         c
     }
 
-    /// Normalise legacy single `redirect_uri` into `redirect_uris` and keep
-    /// the legacy field in sync for older readers.
     fn normalise(&mut self) -> bool {
         let mut changed = false;
         if self.redirect_uris.is_empty() && !self.legacy_redirect_uri.is_empty() {
@@ -137,7 +126,6 @@ pub fn generate_client_secret() -> String {
     random_hex(32)
 }
 
-/// Split the admin UI's one-per-line redirect URI textarea.
 pub fn split_redirect_uris(text: &str) -> Vec<String> {
     text.lines()
         .map(|l| l.trim().to_string())
@@ -159,11 +147,6 @@ const DANGEROUS_SCHEMES: &[&str] = &[
     "chrome-extension",
 ];
 
-/// Validate a redirect URI: must have a scheme, http(s) must have a host, and
-/// a few schemes are refused outright. Custom schemes for native apps are
-/// allowed. Plain `http://` is only accepted for loopback hosts (RFC 8252
-/// §7.3) unless `allow_http` is set. Returns a human readable reason when
-/// invalid.
 pub const MAX_NAME_LEN: usize = 200;
 pub const MAX_URI_LEN: usize = 2048;
 pub const MAX_REDIRECT_URIS: usize = 20;
@@ -335,7 +318,6 @@ mod tests {
 
     #[test]
     fn go_compatible_serialisation() {
-        // Shape written by the Go implementation (v0.0.x), including the legacy field.
         let j = r#"{"abc":{"client_id":"abc","client_secret":"s3","client_name":"Grafana","redirect_uris":["https://g/cb"],"created_at":"2025-11-02T13:09:42.123Z","redirect_uri":"https://g/cb"}}"#;
         let map: HashMap<String, Client> = serde_json::from_str(j).unwrap();
         let c = &map["abc"];
@@ -361,7 +343,6 @@ mod tests {
         assert!(validate_redirect_uri("javascript:alert(1)", false).is_err());
         assert!(validate_redirect_uri("not a uri", false).is_err());
         assert!(validate_redirect_uri("https://x/cb#frag", false).is_err());
-        // plain http only for loopback unless explicitly allowed
         assert!(validate_redirect_uri("http://localhost:6274/cb", false).is_ok());
         assert!(validate_redirect_uri("http://127.0.0.1/cb", false).is_ok());
         assert!(validate_redirect_uri("http://[::1]:8080/cb", false).is_ok());

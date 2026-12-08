@@ -1,8 +1,3 @@
-//! Discovery served on the cluster listener must advertise
-//! endpoints that are reachable from the cluster, while `issuer` and
-//! `authorization_endpoint` stay on the tailnet (or, with
-//! `--cluster-issuer-url`, the cluster listener acts as a second issuer).
-
 mod support;
 
 use axum::body::Body;
@@ -82,7 +77,6 @@ async fn cluster_discovery_uses_host_header_by_default_and_ignores_forwarded_hea
     for path in DOCS {
         let doc = discovery(&app, path, Some("tsidp.tsidp.svc:8080"), &[]).await;
         assert_split(&doc, TAILNET, SVC);
-        // forwarded headers are not trusted on this listener: same document
         let spoofed = discovery(
             &app,
             path,
@@ -95,13 +89,10 @@ async fn cluster_discovery_uses_host_header_by_default_and_ignores_forwarded_hea
         )
         .await;
         assert_eq!(spoofed, doc);
-        // a ClusterIP works just as well
         let ip = discovery(&app, path, Some("10.43.0.5:8080"), &[]).await;
         assert_eq!(ip["token_endpoint"], "http://10.43.0.5:8080/token");
-        // without a Host header there is nothing better than the tailnet URLs
         let bare = discovery(&app, path, None, &[]).await;
         assert_eq!(bare["token_endpoint"], format!("{TAILNET}/token"));
-        // a garbage Host header is not echoed
         let bad = discovery(&app, path, Some("evil.example/x y"), &[]).await;
         assert_eq!(bad["token_endpoint"], format!("{TAILNET}/token"));
     }
@@ -122,8 +113,6 @@ async fn cluster_public_url_wins_over_host_and_tailnet_output_is_unchanged() {
         let doc = discovery(&cluster, path, Some("whatever:1"), &[]).await;
         assert_split(&doc, TAILNET, "http://tsidp.tsidp.svc.cluster.local:8080");
 
-        // Tailnet document: every URL on the tailnet issuer, identical with or
-        // without the cluster flags set.
         let t = discovery(
             &tailnet,
             path,
@@ -246,13 +235,11 @@ async fn cluster_issuer_url_makes_the_cluster_listener_a_second_issuer() {
     let tailnet = tailnet_router(st.clone());
     let cluster = cluster_router(st.clone());
 
-    // discovery: issuer == the URL the RP fetched it from; endpoints default to it too
     for path in DOCS {
         let doc = discovery(&cluster, path, Some("tsidp.tsidp.svc:8080"), &[]).await;
         assert_split(&doc, SVC, SVC);
     }
 
-    // token minted via the cluster listener carries the cluster issuer...
     let code = code_for(&tailnet, &client).await;
     let tok = redeem(&cluster, &client, &code, "tsidp.tsidp.svc:8080").await;
     let claims = decode(&st, tok["id_token"].as_str().unwrap(), &client.id, SVC);
@@ -262,8 +249,6 @@ async fn cluster_issuer_url_makes_the_cluster_listener_a_second_issuer() {
         SVC
     );
 
-    // ...while the same client via the tailnet gets the tailnet issuer, and
-    // tokens from either listener work at either userinfo
     let code = code_for(&tailnet, &client).await;
     let tok2 = redeem(&tailnet, &client, &code, "tsidp.dev.example.ts.net").await;
     let claims2 = decode(&st, tok2["id_token"].as_str().unwrap(), &client.id, TAILNET);
@@ -291,8 +276,6 @@ async fn cluster_issuer_url_makes_the_cluster_listener_a_second_issuer() {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    // refresh on the cluster listener keeps the cluster issuer; the same refresh
-    // chain moved to the tailnet listener gets the tailnet issuer
     let rt = tok["refresh_token"].as_str().unwrap();
     let resp = cluster
         .clone()
@@ -315,7 +298,6 @@ async fn cluster_issuer_url_makes_the_cluster_listener_a_second_issuer() {
         SVC
     );
 
-    // JWT access tokens and exchanged tokens follow the same rule
     let mut c = cfg(None, Some(SVC));
     c.jwt_access_tokens = true;
     c.enable_sts = true;

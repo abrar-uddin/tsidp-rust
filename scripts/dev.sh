@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Run cargo (or any command) inside the project's dev container.
-#   ./scripts/dev.sh cargo test
-#   ./scripts/dev.sh cargo build --release
-#   ./scripts/dev.sh bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+if command -v cygpath >/dev/null; then root="$(cygpath -m "$root")"; export MSYS_NO_PATHCONV=1; fi
 image="rust:1-bookworm"
 if [ $# -eq 0 ]; then set -- cargo build; fi
 docker volume create tsidp-rust-cargo-registry >/dev/null
