@@ -111,6 +111,7 @@ pub async fn authorize(
         .ok_or_else(|| OAuthError::invalid_request("must specify redirect_uri"))?;
     let client_id =
         get("client_id").ok_or_else(|| OAuthError::invalid_request("must specify client_id"))?;
+    let seen_revocations = state.tokens.revocations();
     let client = state.clients.get(client_id).ok_or_else(|| {
         OAuthError::new(
             StatusCode::BAD_REQUEST,
@@ -224,7 +225,14 @@ pub async fn authorize(
         audiences: Vec::new(),
         actor: None,
     };
-    state.tokens.put_code(code.clone(), ar);
+    if state.tokens.put_code(code.clone(), ar, seen_revocations).is_err() {
+        return Ok(redirect_error(
+            redirect_uri,
+            EC_ACCESS_DENIED,
+            "a client was revoked during this request; start the login again",
+            req_state,
+        ));
+    }
     state.metrics.inc_codes();
 
     let mut u = url::Url::parse(redirect_uri)

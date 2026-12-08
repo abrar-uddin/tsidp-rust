@@ -359,14 +359,15 @@ fn issue_tokens(
     let refresh_token = random_hex(32);
 
     let shared = Arc::new(ar);
-    state
-        .tokens
-        .put_access(access_token.clone(), shared.clone());
     let mut rt = (*shared).clone();
     rt.valid_till = now + state.cfg.refresh_token_ttl;
     state
         .tokens
-        .put_refresh(refresh_token.clone(), Arc::new(rt));
+        .issue(
+            (access_token.clone(), shared.clone()),
+            Some((refresh_token.clone(), Arc::new(rt))),
+        )
+        .map_err(|_| OAuthError::invalid_grant("the authorization was revoked"))?;
 
     tracing::info!(
         for_user = %who.login_name,
@@ -647,7 +648,10 @@ async fn token_exchange(
         random_hex(32)
     };
     let scopes = new_ar.scopes.join(" ");
-    state.tokens.put_access(new_token.clone(), Arc::new(new_ar));
+    state
+        .tokens
+        .issue((new_token.clone(), Arc::new(new_ar)), None)
+        .map_err(|_| OAuthError::invalid_grant("the subject token was revoked"))?;
     state.metrics.inc_exchanges();
 
     let mut resp = json!({
