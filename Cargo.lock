@@ -2231,7 +2231,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "parking_lot",
- "pkcs1 0.7.5",
+ "pkcs1 0.8.0",
  "rand 0.8.8",
  "reqwest",
  "rsa 0.9.10",
