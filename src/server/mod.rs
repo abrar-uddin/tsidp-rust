@@ -16,6 +16,7 @@ use axum::routing::{any, get, post};
 use axum::{Extension, Router};
 use parking_lot::RwLock;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -78,6 +79,7 @@ pub struct LinkStatus {
     pub version: String,
     pub last_ok: Option<i64>,
     pub last_error: Option<String>,
+    pub kernel_tun: Option<bool>,
     pub serve_config: Option<Result<String, String>>,
 }
 
@@ -240,8 +242,17 @@ impl AppState {
     }
 
     pub fn ready(&self) -> bool {
-        let link = self.link.read();
-        self.issuer().is_some() && (self.cfg.dev_identity.is_some() || link.running)
+        let running = self.link.read().running;
+        self.issuer().is_some()
+            && (self.cfg.dev_identity.is_some() || running)
+            && !self.listener_is_forgeable()
+    }
+
+    pub fn listener_is_forgeable(&self) -> bool {
+        self.localapi.is_some()
+            && self.cfg.dev_identity.is_none()
+            && self.cfg.listen_is_forward_target()
+            && self.link.read().kernel_tun != Some(true)
     }
 
     pub fn email_domain(&self) -> String {
@@ -379,7 +390,7 @@ pub async fn run(state: Arc<AppState>) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("binding tailnet listener {}: {e}", state.cfg.listen))?;
     if !is_loopback_bind(&state.cfg.listen) && state.cfg.dev_identity.is_none() {
         anyhow::bail!(
-            "the tailnet listener {} is not on loopback. A caller that can reach it can forge X-Forwarded-For. Use 127.0.0.1 and let tailscale serve proxy to it.",
+            "the tailnet listener {} is not on loopback. A caller that can reach it can forge X-Forwarded-For. Use 127.0.0.2 and let tailscale serve proxy to it.",
             state.cfg.listen
         );
     }
@@ -505,6 +516,9 @@ async fn link_task(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<
     }
 }
 
+pub const FORGEABLE: &str = "tailscaled is in userspace mode (or did not report its mode) and forwards tailnet connections to 127.0.0.1, so a tailnet peer can reach the tailnet listener and forge X-Forwarded-For. Set TSIDP_LISTEN=127.0.0.2:8443 and use http://127.0.0.2:8443 as the tailscale serve proxy target";
+static FORGEABLE_LOGGED: AtomicBool = AtomicBool::new(false);
+
 pub async fn poll_link_once(state: &AppState) -> bool {
     match state.resolver.status().await {
         Ok(st) => {
@@ -514,6 +528,7 @@ pub async fn poll_link_once(state: &AppState) -> bool {
                 let mut link = state.link.write();
                 link.running = running;
                 link.version = st.version.clone();
+                link.kernel_tun = st.tun;
                 link.last_ok = Some(now_unix());
                 link.last_error = None;
             }
@@ -535,6 +550,9 @@ pub async fn poll_link_once(state: &AppState) -> bool {
                         "tailscaled is Running but reports no DNS name; is MagicDNS enabled for the tailnet?"
                     ),
                 }
+            }
+            if state.listener_is_forgeable() && !FORGEABLE_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::error!(listen = %state.cfg.listen, "{FORGEABLE}");
             }
             if running && state.issuer().is_some() {
                 ensure_serve_config(state).await;
@@ -563,8 +581,8 @@ pub async fn ensure_serve_config(state: &AppState) {
         .as_ref()
         .is_some_and(|r| r.is_ok());
     let Some(issuer) = state.issuer() else { return };
-    let Some(local_port) = state.cfg.listen_port() else {
-        tracing::warn!(listen = %state.cfg.listen, "cannot determine local port for serve config");
+    let Some(backend) = state.cfg.serve_backend() else {
+        tracing::warn!(listen = %state.cfg.listen, "cannot determine the proxy target for the serve config");
         return;
     };
     let result = async {
@@ -573,7 +591,7 @@ pub async fn ensure_serve_config(state: &AppState) {
             &current,
             &issuer.host,
             state.cfg.issuer_port(),
-            local_port,
+            &backend,
             state.cfg.funnel,
         ) {
             None => Ok(None),
@@ -585,7 +603,7 @@ pub async fn ensure_serve_config(state: &AppState) {
                 })?;
                 api.set_serve_config(&next, &etag).await?;
                 Ok(Some(format!(
-                    "configured https://{}:{} -> http://127.0.0.1:{local_port} (funnel={})",
+                    "configured https://{}:{} -> {backend} (funnel={})",
                     issuer.host,
                     state.cfg.issuer_port(),
                     state.cfg.funnel

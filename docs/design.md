@@ -15,13 +15,13 @@ also better for Kubernetes:
 ┌─ pod ──────────────────────────────────────────────────────────────────┐
 │  tailscale (sidecar, userspace)         tsidp                          │
 │  ───────────────────────────────        ───────────────────────────────│
-│  https://idp.tn.ts.net:443  ──serve──►  127.0.0.1:8443  tailnet router │
+│  https://idp.tn.ts.net:443  ──serve──►  127.0.0.2:8443  tailnet router │
 │       (TLS, identity, funnel flag)         trusts X-Forwarded-For      │
 │  /var/run/tailscale/tailscaled.sock ◄──  LocalAPI: whois, status,      │
 │                                            serve-config                │
-│                                         0.0.0.0:8080   cluster router  │
+│                                         <pod ip>:8080  cluster router  │
 │                                            token, userinfo, jwks only  │
-│                                         0.0.0.0:9464   admin router    │
+│                                         <pod ip>:9464  admin router    │
 │                                            /healthz /readyz /metrics   │
 └────────────────────────────────────────────────────────────────────────┘
 ```
@@ -38,12 +38,30 @@ also better for Kubernetes:
   can get to the `Service` can not act as a tailnet user. The browser part of
   OIDC (`/authorize`) always uses the tailnet URL, because the identity comes
   from the tailnet.
-* The two containers use the same pod network namespace. Thus nothing outside
-  the pod can get to the loopback listener, and tsidp can trust
-  `X-Forwarded-For` there. The tailnet listener (`--listen`, `TSIDP_LISTEN`)
-  must be on loopback. If it is not on loopback, tsidp stops at start-up with
-  an error. The only exception is `--dev-identity`. For the `TS_USERSPACE=true`
-  mode of the sidecar, see [Known limits](#known-limits).
+* The two containers use the same pod network namespace. tsidp trusts
+  `X-Forwarded-For` on the tailnet listener, so only `tailscale serve` must be
+  able to connect to it. Two rules give this result:
+  * The tailnet listener (`--listen`, `TSIDP_LISTEN`) must be on loopback. If
+    it is not, tsidp stops at start-up. The only exception is
+    `--dev-identity`.
+  * The listener must not be on `127.0.0.1`, `::1` or a wildcard address when
+    the sidecar is in userspace mode. In that mode, tailscaled sends each
+    tailnet TCP connection for the node to `127.0.0.1:<port>` (see
+    `wgengine/netstack` in the Tailscale source). The default is
+    `127.0.0.2:8443`. tailscaled does not forward to that address, and
+    `tailscale serve` accepts it as a proxy target. If the listener is on a
+    forwarded address and tailscaled does not report kernel mode (`TUN` in the
+    status reply), tsidp refuses each request that needs an identity and is
+    not ready.
+* The official tsidp does not have this problem in its default mode. It
+  contains the node (`tsnet`) and reads the peer address from the connection.
+  It trusts `X-Forwarded-For` only with `-use-local-tailscaled`, which it marks
+  as a mode for development. The sidecar design of this project is equivalent
+  to that mode, so the two rules above are necessary.
+* A Unix socket was examined as the listener. tailscaled accepts a `unix:`
+  proxy target only from root, and the pod does not run as root.
+* In Kubernetes, the admin and cluster listeners use the pod IP, not a
+  wildcard address, for the same reason.
 * The two containers run as uid 65532. Thus tsidp has write access to LocalAPI
   and can install the serve configuration itself. A `TS_SERVE_CONFIG`
   ConfigMap gives the same result as a declaration. It also works when tsidp
@@ -192,12 +210,6 @@ capability rules, the admin UI and expiry by clock time.
 
 ## Known limits
 
-* In the `TS_USERSPACE=true` mode of the sidecar, it is not confirmed that a
-  tailnet peer can not get to `127.0.0.1:8443` of the pod directly. If it can,
-  it can send a false `X-Forwarded-For`. To prevent this, use a tailnet ACL
-  that permits only `tcp:443` to the tsidp node. To check, use a second
-  device. This command must fail to connect:
-  `curl -H 'X-Forwarded-For: <admin ip>' http://<idp tailnet ip>:8443/clients`.
 * A registered client with valid credentials can exchange or introspect each
   live token that it has. Only callers without credentials are limited to
   their own tokens.

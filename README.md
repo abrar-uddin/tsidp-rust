@@ -124,7 +124,7 @@ and `TS_SOCKET` as old aliases.
 
 | flag | env | default | purpose |
 |---|---|---|---|
-| `--listen` | `TSIDP_LISTEN` | `127.0.0.1:8443` | tailnet listener behind `tailscale serve`. Must be on loopback (see Security notes) |
+| `--listen` | `TSIDP_LISTEN` | `127.0.0.2:8443` | tailnet listener behind `tailscale serve`. It must be a loopback address, and not `127.0.0.1` with a userspace sidecar (see Security notes) |
 | `--cluster-listen` | `TSIDP_CLUSTER_LISTEN` | off | endpoints without identity for clients in the cluster |
 | `--cluster-public-url` | `TSIDP_CLUSTER_PUBLIC_URL` | request Host | base URL that the discovery of the cluster listener gives for token/userinfo/jwks |
 | `--cluster-issuer-url` | `TSIDP_CLUSTER_ISSUER_URL` | off | make the cluster listener a second issuer (strict RPs only, not with kube-apiserver) |
@@ -172,9 +172,23 @@ authentication. This identity goes with each request from the machine of the
 user. This includes the requests that a web page in the browser of the user
 makes. The defaults are set for this condition.
 
-* **The tailnet listener must be on loopback.** The listener trusts the
-  `X-Forwarded-For` header. If `--listen` is not a loopback address, tsidp
-  does not start. The only exception is `--dev-identity`.
+* **The tailnet listener must be on loopback, and not on `127.0.0.1` with a
+  userspace sidecar.** The listener trusts the `X-Forwarded-For` header. A
+  sidecar with `TS_USERSPACE=true` sends each tailnet connection for the node
+  to `127.0.0.1:<port>`. Thus a tailnet peer that the policy permits can reach
+  a listener on `127.0.0.1` or `0.0.0.0` directly and send a false header.
+  The default is `127.0.0.2:8443`, which the sidecar does not forward to. The
+  serve configuration uses `http://127.0.0.2:8443` as its target.
+  * If `--listen` is not a loopback address, tsidp does not start.
+  * If `--listen` is `127.0.0.1`, `::1`, `localhost` or a wildcard address,
+    and tailscaled does not report kernel mode, tsidp refuses each request
+    that needs an identity. `/readyz` returns `503` with the reason.
+  * The only exception is `--dev-identity`.
+  * Release 0.1.0 used `127.0.0.1:8443` and has this fault. See
+    [Upgrade from 0.1.0](#upgrade-from-010).
+* **The admin and cluster listeners use the pod IP in Kubernetes.** The
+  manifests set `$(POD_IP):9464` and `$(POD_IP):8080`. A wildcard address
+  lets a tailnet peer reach them through the userspace sidecar.
 * **Browser endpoints have a CSRF check.** The admin UI, `/clients` and
   `/register` require `Sec-Fetch-Site: same-origin` (or a matching `Origin`)
   on requests that change data. Callers that are not browsers (curl,
@@ -229,9 +243,11 @@ makes. The defaults are set for this condition.
   client change at a time. Memory changes only after the store accepts the
   write. After a failed write, tsidp reads the store again.
 * **The serve configuration is checked on each pass.** If a different writer
-  removes the tsidp handler, tsidp puts it back. tsidp writes only when the
-  reply has an ETag. If there is no ETag, `/readyz` shows the error. Then set
-  `TS_SERVE_CONFIG` on the sidecar.
+  removes the tsidp handler, tsidp puts it back. This works only when tsidp
+  runs as root or as the same user as tailscaled (the Kubernetes manifests do
+  this). In `compose.yaml`, tailscaled runs as root and tsidp does not, so
+  `TSIDP_CONFIGURE_SERVE` is off and the sidecar installs `serve.json`.
+  tsidp writes only when the reply has an ETag.
 * **Admin UI** output is attribute-escaped. The server sends a strict
   `Content-Security-Policy` (no inline script, no framing).
 * **Admin listener** (`/healthz`, `/readyz`, `/metrics`) has no
@@ -248,12 +264,6 @@ makes. The defaults are set for this condition.
 
 ### Known limits
 
-* In `TS_USERSPACE=true` mode, it is not confirmed that a tailnet peer can not
-  reach `127.0.0.1:8443` of the pod directly. If it can, it can forge
-  `X-Forwarded-For`. To prevent this, use a tailnet ACL that permits only
-  `tcp:443` to the tsidp node. To check this, run the command below from a
-  second device. The connection must fail:
-  `curl -H 'X-Forwarded-For: <admin ip>' http://<idp tailnet ip>:8443/clients`.
 * A person who has a used authorization code can send it again. This revokes
   the tokens of that login, and the user must log in again. tsidp does this
   before it checks the client credentials.
@@ -307,6 +317,24 @@ Agents can use two skills. `.claude/skills/verify-tsidp` drives a real server.
 
 Open the folder in VS Code. Then select "Reopen in Container". The container
 has rust-analyzer, kubectl and helm (`.devcontainer/devcontainer.json`).
+
+## Upgrade from 0.1.0
+
+Release 0.1.0 listens on `127.0.0.1:8443`. With a userspace sidecar, a tailnet
+peer that the policy permits to connect to port 8443 can act as each user.
+A peer that has only `tcp:443` can not. Do these steps:
+
+1. Set `TSIDP_LISTEN=127.0.0.2:8443`, or remove the variable.
+2. Change the proxy target in the serve configuration (`serve.json`, the
+   ConfigMap, or the chart) to `http://127.0.0.2:8443`.
+3. In Kubernetes, set `TSIDP_ADMIN_LISTEN` and `TSIDP_CLUSTER_LISTEN` to the
+   pod IP, as the manifests in this repository do.
+4. Do this check from a tailnet device that has access to all ports of the
+   node. The connection must fail:
+   `curl -H 'X-Forwarded-For: <admin ip>' http://<idp tailnet ip>:8443/clients`.
+
+If you keep `127.0.0.1:8443` with a userspace sidecar, the new version does
+not become ready. This is intended.
 
 ## Migrating from the Go tsidp
 

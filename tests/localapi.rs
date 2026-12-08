@@ -13,7 +13,10 @@ use support::*;
 use tsidp::clients::Client;
 use tsidp::config::Config;
 use tsidp::identity::{IdentityResolver, LocalApiResolver, ResolveError};
-use tsidp::server::{AppState, admin_router, ensure_serve_config, poll_link_once, tailnet_router};
+use tsidp::server::caller::Caller;
+use tsidp::server::{
+    AppState, Listener, admin_router, ensure_serve_config, poll_link_once, tailnet_router,
+};
 use tsidp::store::MemoryStore;
 use tsidp::tailscale::LocalApi;
 
@@ -108,6 +111,36 @@ async fn resolver_maps_not_found_and_parses_identity() {
 }
 
 #[tokio::test]
+async fn a_listener_that_userspace_tailscaled_forwards_to_is_refused() {
+    let mock = MockLocalApi::start().await;
+    mock.set_whois("100.64.0.7", whois_json("alice@example.com", json!([])));
+    let caller = Caller {
+        listener: Listener::Tailnet,
+        remote_addr: Some("100.64.0.7".into()),
+        is_funnel: false,
+    };
+
+    let mut cfg = cfg_for(&mock);
+    cfg.listen = "127.0.0.1:8443".into();
+    let state = state_for(cfg).await;
+    mock.state.lock().status["TUN"] = json!(false);
+    poll_link_once(&state).await;
+    assert!(!state.ready());
+    assert!(state.identify(&caller).await.is_err());
+
+    mock.state.lock().status["TUN"] = json!(true);
+    poll_link_once(&state).await;
+    assert!(state.ready());
+    assert!(state.identify(&caller).await.is_ok());
+
+    let state = state_for(cfg_for(&mock)).await;
+    mock.state.lock().status["TUN"] = json!(false);
+    poll_link_once(&state).await;
+    assert!(state.ready());
+    assert!(state.identify(&caller).await.is_ok());
+}
+
+#[tokio::test]
 async fn link_loop_derives_issuer_and_writes_serve_config() {
     let mock = MockLocalApi::start().await;
     let state = state_for(cfg_for(&mock)).await;
@@ -125,7 +158,7 @@ async fn link_loop_derives_issuer_and_writes_serve_config() {
     assert_eq!(serve["TCP"]["443"]["HTTPS"], true);
     assert_eq!(
         serve["Web"]["idp.tn.ts.net:443"]["Handlers"]["/"]["Proxy"],
-        "http://127.0.0.1:8443"
+        "http://127.0.0.2:8443"
     );
     assert!(serve.get("AllowFunnel").is_none());
     let writes = mock
@@ -403,7 +436,7 @@ async fn link_loop_restores_a_serve_config_that_another_writer_replaced() {
     assert!(poll_link_once(&state).await);
     assert_eq!(
         mock.state.lock().serve["Web"]["idp.tn.ts.net:443"]["Handlers"]["/"]["Proxy"],
-        "http://127.0.0.1:8443"
+        "http://127.0.0.2:8443"
     );
     {
         let mut st = mock.state.lock();
@@ -414,7 +447,7 @@ async fn link_loop_restores_a_serve_config_that_another_writer_replaced() {
     let serve = mock.state.lock().serve.clone();
     assert_eq!(
         serve["Web"]["idp.tn.ts.net:443"]["Handlers"]["/"]["Proxy"],
-        "http://127.0.0.1:8443"
+        "http://127.0.0.2:8443"
     );
     assert_eq!(
         serve["TCP"]["80"]["HTTP"], true,

@@ -219,7 +219,7 @@ pub fn desired_serve_config(
     current: &Value,
     fqdn: &str,
     public_port: u16,
-    local_port: u16,
+    backend: &str,
     funnel: bool,
 ) -> Option<Value> {
     let mut next = current.clone();
@@ -248,7 +248,7 @@ pub fn desired_serve_config(
     }
     web.as_object_mut().unwrap().insert(
         host_port.clone(),
-        serde_json::json!({ "Handlers": { "/": { "Proxy": format!("http://127.0.0.1:{local_port}") } } }),
+        serde_json::json!({ "Handlers": { "/": { "Proxy": backend } } }),
     );
 
     if funnel {
@@ -278,14 +278,18 @@ mod tests {
     #[test]
     fn serve_config_from_empty() {
         let cur = Value::Object(Default::default());
-        let next = desired_serve_config(&cur, "idp.tn.ts.net", 443, 8443, false).unwrap();
+        let next = desired_serve_config(&cur, "idp.tn.ts.net", 443, "http://127.0.0.2:8443", false)
+            .unwrap();
         assert_eq!(next["TCP"]["443"]["HTTPS"], true);
         assert_eq!(
             next["Web"]["idp.tn.ts.net:443"]["Handlers"]["/"]["Proxy"],
-            "http://127.0.0.1:8443"
+            "http://127.0.0.2:8443"
         );
         assert!(next.get("AllowFunnel").is_none());
-        assert!(desired_serve_config(&next, "idp.tn.ts.net", 443, 8443, false).is_none());
+        assert!(
+            desired_serve_config(&next, "idp.tn.ts.net", 443, "http://127.0.0.2:8443", false)
+                .is_none()
+        );
     }
 
     #[test]
@@ -295,10 +299,13 @@ mod tests {
             "Web": {"other.tn.ts.net:8080": {"Handlers": {"/": {"Text": "hi"}}}},
             "AllowFunnel": {"idp.tn.ts.net:443": true}
         });
-        let next = desired_serve_config(&cur, "idp.tn.ts.net", 443, 8443, false).unwrap();
+        let next = desired_serve_config(&cur, "idp.tn.ts.net", 443, "http://127.0.0.2:8443", false)
+            .unwrap();
         assert_eq!(next["TCP"]["8080"]["TCPForward"], "127.0.0.1:9000");
         assert!(next.get("AllowFunnel").is_none());
-        let again = desired_serve_config(&next, "idp.tn.ts.net", 443, 8443, true).unwrap();
+        let again =
+            desired_serve_config(&next, "idp.tn.ts.net", 443, "http://127.0.0.2:8443", true)
+                .unwrap();
         assert_eq!(again["AllowFunnel"]["idp.tn.ts.net:443"], true);
     }
 }

@@ -8,6 +8,7 @@ the body of its GitHub Release.
 ## [Unreleased]
 
 ### Security
+- **Identity forgery through the tailnet listener (also in 0.1.0).** A sidecar in userspace mode sends tailnet connections for the node to `127.0.0.1`. A tailnet peer with policy access to port 8443 could connect to tsidp directly and select its identity with `X-Forwarded-For`. The tailnet listener now uses `127.0.0.2:8443`. tsidp refuses to work on `127.0.0.1`, `::1` or a wildcard address unless tailscaled reports kernel mode. The Kubernetes manifests use the pod IP for the admin and cluster listeners. See "Upgrade from 0.1.0" in the README.
 - Refresh tokens: a replayed refresh token revokes all tokens of the same login. Before, a request in progress could store a new token after the revocation.
 - Clients: delete of a client, rotation of its secret, and a change of its redirect URIs revoke all its codes and tokens.
 - Authorization codes: a second use of a code revokes the tokens that the first use issued.
@@ -20,7 +21,9 @@ the body of its GitHub Release.
 - The final image base is pinned by digest. Dependabot updates cargo, docker and GitHub Actions.
 
 ### Changed
+- The default of `--listen` is `127.0.0.2:8443`. The serve configuration in `compose.yaml`, the kustomize base and the chart uses `http://127.0.0.2:8443`. An existing serve configuration with `http://127.0.0.1:8443` must change.
 - The tailnet listener must be on loopback. A different address is a start-up error unless `--dev-identity` is set.
+- `compose.yaml` has a third container that holds the network namespace, so a restart of the sidecar does not disconnect tsidp. It sets `TSIDP_CONFIGURE_SERVE=0`, because tsidp does not run as the user of tailscaled there.
 - A stored signing key that is not valid stops the start. tsidp does not replace it. Delete the key to get a new one.
 - `/userinfo` no longer returns `email` or profile claims without the related scope.
 - A refresh request with a new `resource` returns `invalid_request`.
@@ -29,7 +32,7 @@ the body of its GitHub Release.
 ### Fixed
 - Two processes that start on an empty store now use one signing key.
 - Two client writes at the same time no longer lose one write. A failed write no longer leaves memory different from the store.
-- tsidp puts its serve handler back if another writer removes it.
+- tsidp puts its serve handler back if another writer removes it. This needs the user of tailscaled or root, as in the Kubernetes manifests.
 - `scripts/dev.sh` works from Git Bash on Windows.
 
 ### Added

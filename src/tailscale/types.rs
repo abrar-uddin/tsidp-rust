@@ -57,6 +57,8 @@ pub struct Status {
     pub version: String,
     #[serde(rename = "BackendState")]
     pub backend_state: String,
+    #[serde(rename = "TUN")]
+    pub tun: Option<bool>,
     #[serde(rename = "AuthURL")]
     pub auth_url: String,
     #[serde(rename = "TailscaleIPs")]

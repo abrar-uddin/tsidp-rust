@@ -54,7 +54,9 @@ tsidp:
   logLevel: info
   logFormat: json
   # The cluster-facing listener (token/userinfo/jwks). Disable with "".
-  clusterListen: 0.0.0.0:8080
+  # Use the pod IP, not 0.0.0.0: a userspace tailscaled forwards tailnet
+  # connections to the wildcard address. For an IPv6 pod, use "[$(POD_IP)]:8080".
+  clusterListen: "$(POD_IP):8080"
   # URL in-cluster apps use for that listener; advertised by its discovery
   # document. Defaults to http://<release>.<namespace>.svc:<service.port>.
   clusterPublicUrl: ""

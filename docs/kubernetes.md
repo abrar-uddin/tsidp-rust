@@ -136,14 +136,21 @@ Kubernetes RBAC easy, because the username claim is a long pseudo email
 address for GitHub and passkey logins (see [kube-apiserver](#kube-apiserver)).
 
 Permit only `tcp:443` to the tsidp node. Do not give a wider grant or ACL to
-`tag:tsidp`. With `TS_USERSPACE=true`, it is not confirmed that a tailnet peer
-cannot get access to `127.0.0.1:8443` of the pod. If a peer can get access, it
-can forge `X-Forwarded-For`. To do a check, run this command from a second
-device. The command must fail to connect.
+`tag:tsidp`. This is a second protection. The first protection is the listener
+address: with `TS_USERSPACE=true`, tailscaled sends each tailnet connection for
+the node to `127.0.0.1:<port>`, so tsidp listens on `127.0.0.2:8443` and the
+other listeners use the pod IP. A grant from admins to all ports of all nodes
+is common. To do a check, run these commands from a device that has such a
+grant. Each command must fail to connect.
 
 ```sh
-curl -H 'X-Forwarded-For: <admin ip>' http://<idp tailnet ip>:8443/clients
+curl -m 10 -H 'X-Forwarded-For: <admin ip>' http://<idp tailnet ip>:8443/clients
+curl -m 10 http://<idp tailnet ip>:9464/metrics
+curl -m 10 http://<idp tailnet ip>:8080/.well-known/openid-configuration
 ```
+
+For a pod with only an IPv6 address, write the listener addresses as
+`[$(POD_IP)]:8080` and `[$(POD_IP)]:9464`.
 
 ## Install with kustomize
 
@@ -465,7 +472,9 @@ scripts/e2e-login.sh https://idp.<tailnet>.ts.net <client id> https://app/cb
 | `LocalAPI refused to write the serve config` | tsidp does not run as the uid of tailscaled; keep the `TS_SERVE_CONFIG` ConfigMap (the default) or run both containers as 65532 |
 | `/readyz` shows `the serve-config reply has no ETag` | tsidp writes the serve config only when the GET reply has an ETag; set `TS_SERVE_CONFIG` on the sidecar |
 | tsidp does not start: `the stored oidc-key.json is not a valid signing key` | tsidp does not replace a bad key; delete `oidc-key.json` from the state (the `tsidp-state` Secret or the volume) and restart; tokens that the old key signed then fail verification |
-| tsidp does not start: `the tailnet listener ... is not on loopback` | the tailnet listener trusts `X-Forwarded-For`; set `--listen` (`TSIDP_LISTEN`) to a loopback address such as `127.0.0.1:8443`; `tailscale serve` sends requests to it |
+| tsidp does not start: `the tailnet listener ... is not on loopback` | the tailnet listener trusts `X-Forwarded-For`; set `--listen` (`TSIDP_LISTEN`) to `127.0.0.2:8443`; `tailscale serve` sends requests to it |
+| `/readyz` returns `503` with `tailscaled is in userspace mode ... forge X-Forwarded-For` | `TSIDP_LISTEN` is `127.0.0.1`, `::1`, `localhost` or a wildcard address; set it to `127.0.0.2:8443` and set the proxy target in the serve configuration to `http://127.0.0.2:8443` |
+| the issuer URL returns `502` after an upgrade | the serve configuration still has the target `http://127.0.0.1:8443`; change it to `http://127.0.0.2:8443` |
 | `state directory ... is not writable by uid 65532` | set `fsGroup: 65532` (the default manifests do) or change the owner of the volume |
 | the browser gets `access_denied: 100.x.y.z is not a tailnet peer` | the request did not come through `tailscale serve`, or the policy does not let the user get access to `tag:tsidp:443` |
 | `application capability allow_admin_ui not granted` | add the grant above for your user |

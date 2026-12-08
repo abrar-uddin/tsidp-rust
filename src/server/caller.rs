@@ -79,6 +79,14 @@ impl AppState {
                 "this endpoint needs the caller's tailnet identity; use it via {issuer} instead of the cluster listener"
             )));
         }
+        if self.listener_is_forgeable() {
+            self.metrics.denied();
+            return Err(OAuthError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                super::error::EC_TEMPORARILY_UNAVAILABLE,
+                super::FORGEABLE,
+            ));
+        }
         let addr = match &caller.remote_addr {
             Some(a) => a.clone(),
             None if self.cfg.dev_identity.is_some() => "127.0.0.1".to_string(),

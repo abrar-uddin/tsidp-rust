@@ -18,6 +18,7 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     let body = json!({
         "ready": ready,
         "issuer": issuer.map(|i| i.url),
+        "error": state.listener_is_forgeable().then_some(super::FORGEABLE),
         "tailscaled": {
             "running": link.running,
             "reachable": link.last_error.is_none(),

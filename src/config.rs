@@ -28,8 +28,8 @@ pub struct Config {
     #[arg(
         long,
         env = "TSIDP_LISTEN",
-        default_value = "127.0.0.1:8443",
-        help = "Tailnet-facing listener. `tailscale serve` (in the sidecar) proxies https://<hostname>.<tailnet>.ts.net to this address. It trusts the X-Forwarded-For header, so keep it on loopback"
+        default_value = "127.0.0.2:8443",
+        help = "Tailnet-facing listener. `tailscale serve` (in the sidecar) proxies https://<hostname>.<tailnet>.ts.net to this address. It trusts the X-Forwarded-For header. It must be a loopback address. Do not use 127.0.0.1 or ::1 with a userspace tailscaled, because tailscaled forwards tailnet connections to those addresses"
     )]
     pub listen: String,
 
@@ -265,6 +265,27 @@ impl Config {
         self.listen.rsplit(':').next()?.parse().ok()
     }
 
+    pub fn serve_backend(&self) -> Option<String> {
+        if let Ok(addr) = self.listen.parse::<std::net::SocketAddr>() {
+            return Some(format!("http://{addr}"));
+        }
+        let port: u16 = self.listen.strip_prefix("localhost:")?.parse().ok()?;
+        Some(format!("http://127.0.0.1:{port}"))
+    }
+
+    pub fn listen_is_forward_target(&self) -> bool {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        match self.listen.parse::<std::net::SocketAddr>() {
+            Ok(addr) => {
+                let ip = addr.ip();
+                ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    || ip.is_unspecified()
+            }
+            Err(_) => true,
+        }
+    }
+
     pub fn for_tests() -> Self {
         let mut c = Config::parse_from(["tsidp-server"]);
         c.dev_identity = Some("alice@example.com".into());
@@ -280,7 +301,24 @@ mod tests {
     #[test]
     fn defaults_and_helpers() {
         let c = Config::parse_from(["tsidp-server"]);
-        assert_eq!(c.listen, "127.0.0.1:8443");
+        assert_eq!(c.listen, "127.0.0.2:8443");
+        assert_eq!(c.serve_backend().as_deref(), Some("http://127.0.0.2:8443"));
+        assert!(!c.listen_is_forward_target());
+        for reachable in [
+            "127.0.0.1:8443",
+            "[::1]:8443",
+            "0.0.0.0:8443",
+            "localhost:8443",
+        ] {
+            let c = Config::parse_from(["tsidp-server", "--listen", reachable]);
+            assert!(c.listen_is_forward_target(), "{reachable}");
+        }
+        assert_eq!(
+            Config::parse_from(["tsidp-server", "--listen", "localhost:9"])
+                .serve_backend()
+                .as_deref(),
+            Some("http://127.0.0.1:9")
+        );
         assert_eq!(c.listen_port(), Some(8443));
         assert_eq!(c.issuer_port(), 443);
         assert!(c.issuer_port.is_none() && c.startup_warnings.is_empty());
