@@ -11,11 +11,11 @@ the body of its GitHub Release.
 - Refresh tokens: a replayed refresh token revokes all tokens of the same login. Before, a request in progress could store a new token after the revocation.
 - Clients: delete of a client, rotation of its secret, and a change of its redirect URIs revoke all its codes and tokens.
 - Authorization codes: a second use of a code revokes the tokens that the first use issued.
-- Token exchange: the new token expires no later than the subject token. tsidp checks the user with tailscaled again. A caller without client credentials can exchange only a token that was issued to it. An actor token must belong to the caller.
+- Token exchange: the new token expires no later than the subject token, and `expires_in` shows the real value. tsidp checks the user with tailscaled again. A caller without client credentials can exchange only a token that was issued to it. An actor token must belong to the caller.
 - `/introspect`: a caller without client credentials sees only its own tokens.
 - `/userinfo`: the claims follow the scopes of the token.
 - `/token`: a `resource` parameter can not add a resource to a grant.
-- Limits on pending codes, live access tokens, dynamically registered clients, redirect URIs and client names.
+- Limits on pending codes, live access tokens (total and for each user), dynamically registered clients, redirect URIs and client names.
 - The serve configuration is written only with `If-Match`.
 - The final image base is pinned by digest. Dependabot updates cargo, docker and GitHub Actions.
 

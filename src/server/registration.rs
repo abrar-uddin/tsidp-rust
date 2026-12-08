@@ -99,19 +99,6 @@ pub async fn register(
     {
         return Err(metadata("a metadata field is too long".into()));
     }
-    let registered = state
-        .clients
-        .list()
-        .iter()
-        .filter(|c| c.dynamically_registered)
-        .count();
-    if registered >= crate::clients::MAX_DCR_CLIENTS {
-        return Err(OAuthError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-            "the limit of dynamically registered clients is reached; an administrator must delete unused clients",
-        ));
-    }
     let public = req.token_endpoint_auth_method == AUTH_METHOD_NONE;
     let mut c = Client::new(&req.client_name, req.redirect_uris, public);
     c.token_endpoint_auth_method = if req.token_endpoint_auth_method.is_empty() {
@@ -133,11 +120,18 @@ pub async fn register(
     c.logo_uri = req.logo_uri;
     c.contacts = req.contacts;
     c.dynamically_registered = true;
-    state
+    let stored = state
         .clients
-        .insert(c.clone())
+        .insert_dynamic(c.clone())
         .await
         .map_err(|e| OAuthError::server_error("failed to store client").detail(e))?;
+    if !stored {
+        return Err(OAuthError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "the limit of dynamically registered clients is reached; an administrator must delete unused clients",
+        ));
+    }
     state.metrics.inc_registrations();
     tracing::info!(client_id = %c.id, name = %c.name, public, "client registered via DCR");
     let issuer = state.issuer().map(|i| i.url).unwrap_or_default();

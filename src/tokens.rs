@@ -58,6 +58,8 @@ struct Inner {
     refresh: HashMap<String, Arc<AuthRequest>>,
     used_refresh: HashMap<String, (String, i64)>,
     used_codes: HashMap<String, (String, i64)>,
+    codes_by_subject: HashMap<String, usize>,
+    access_by_subject: HashMap<String, usize>,
     families: HashMap<String, Family>,
     revocations: u64,
 }
@@ -83,6 +85,29 @@ use Refused::{Full, Revoked};
 pub const MAX_CODES: usize = 10_000;
 pub const MAX_CODES_PER_SUBJECT: usize = 100;
 pub const MAX_ACCESS_TOKENS: usize = 100_000;
+pub const MAX_ACCESS_TOKENS_PER_SUBJECT: usize = 1_000;
+
+fn recount(g: &mut Inner) {
+    g.codes_by_subject.clear();
+    for ar in g.codes.values() {
+        *g.codes_by_subject.entry(ar.identity.subject()).or_default() += 1;
+    }
+    g.access_by_subject.clear();
+    for ar in g.access.values() {
+        *g.access_by_subject
+            .entry(ar.identity.subject())
+            .or_default() += 1;
+    }
+}
+
+fn forget(counts: &mut HashMap<String, usize>, subject: &str) {
+    if let Some(n) = counts.get_mut(subject) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(subject);
+        }
+    }
+}
 
 fn revoke_family_locked(g: &mut Inner, family: &str) -> usize {
     let before = g.codes.len() + g.access.len() + g.refresh.len();
@@ -90,6 +115,7 @@ fn revoke_family_locked(g: &mut Inner, family: &str) -> usize {
     g.codes.retain(|_, ar| ar.family != family);
     g.access.retain(|_, ar| ar.family != family);
     g.refresh.retain(|_, ar| ar.family != family);
+    recount(g);
     before - (g.codes.len() + g.access.len() + g.refresh.len())
 }
 
@@ -109,14 +135,19 @@ impl TokenStore {
             return Err(Revoked);
         }
         let subject = ar.identity.subject();
-        let same_subject = g
-            .codes
-            .values()
-            .filter(|c| c.identity.subject() == subject)
-            .count();
-        if g.codes.len() >= MAX_CODES || same_subject >= MAX_CODES_PER_SUBJECT {
-            return Err(Full);
+        let full = |g: &Inner| {
+            g.codes.len() >= MAX_CODES
+                || g.codes_by_subject.get(&subject).copied().unwrap_or(0) >= MAX_CODES_PER_SUBJECT
+        };
+        if full(&g) {
+            let now = now_unix();
+            g.codes.retain(|_, c| !c.is_expired(now));
+            recount(&mut g);
+            if full(&g) {
+                return Err(Full);
+            }
         }
+        *g.codes_by_subject.entry(subject).or_default() += 1;
         g.families.insert(
             ar.family.clone(),
             Family {
@@ -133,6 +164,7 @@ impl TokenStore {
         let now = now_unix();
         match g.codes.remove(code) {
             Some(ar) => {
+                forget(&mut g.codes_by_subject, &ar.identity.subject());
                 g.used_codes
                     .insert(code.to_string(), (ar.family.clone(), ar.valid_till));
                 (!ar.is_expired(now)).then_some(ar)
@@ -162,11 +194,23 @@ impl TokenStore {
         let last = refresh
             .as_ref()
             .map_or(access.1.valid_till, |r| r.1.valid_till);
-        if g.access.len() >= MAX_ACCESS_TOKENS {
-            return Err(Full);
+        let subject = access.1.identity.subject();
+        let full = |g: &Inner| {
+            g.access.len() >= MAX_ACCESS_TOKENS
+                || g.access_by_subject.get(&subject).copied().unwrap_or(0)
+                    >= MAX_ACCESS_TOKENS_PER_SUBJECT
+        };
+        if full(&g) {
+            let now = now_unix();
+            g.access.retain(|_, a| !a.is_expired(now));
+            recount(&mut g);
+            if full(&g) {
+                return Err(Full);
+            }
         }
         let family = g.families.get_mut(&access.1.family).ok_or(Revoked)?;
         family.valid_till = family.valid_till.max(last);
+        *g.access_by_subject.entry(subject).or_default() += 1;
         g.access.insert(access.0, access.1);
         if let Some((token, ar)) = refresh {
             g.refresh.insert(token, ar);
@@ -179,6 +223,7 @@ impl TokenStore {
         let ar = g.access.get(token)?.clone();
         if ar.is_expired(now_unix()) {
             g.access.remove(token);
+            forget(&mut g.access_by_subject, &ar.identity.subject());
             return None;
         }
         Some(ar)
@@ -223,6 +268,7 @@ impl TokenStore {
         g.codes.retain(|_, ar| keep(ar));
         g.access.retain(|_, ar| keep(ar));
         g.refresh.retain(|_, ar| keep(ar));
+        recount(g);
     }
 
     pub fn cleanup(&self) -> usize {
@@ -235,6 +281,7 @@ impl TokenStore {
         g.used_refresh.retain(|_, (_, exp)| *exp > now);
         g.used_codes.retain(|_, (_, exp)| *exp > now);
         g.families.retain(|_, f| f.valid_till > now);
+        recount(&mut g);
         before - (g.codes.len() + g.access.len() + g.refresh.len() + g.used_refresh.len())
     }
 
@@ -454,6 +501,53 @@ mod tests {
         who.user_id += 1;
         other.identity = Arc::new(who);
         assert_eq!(s.put_code("other".into(), other, 0), Ok(()));
+    }
+
+    #[test]
+    fn one_subject_can_not_hold_more_than_the_access_token_limit() {
+        let s = TokenStore::default();
+        s.put_code("c".into(), ar("f", "c", now_unix() + 300), 0)
+            .unwrap();
+        for i in 0..MAX_ACCESS_TOKENS_PER_SUBJECT {
+            s.issue(
+                (format!("a{i}"), Arc::new(ar("f", "c", now_unix() + 300))),
+                None,
+            )
+            .unwrap();
+        }
+        let more = s.issue(
+            ("more".into(), Arc::new(ar("f", "c", now_unix() + 300))),
+            None,
+        );
+        assert_eq!(more, Err(Full));
+        let mut who = Identity::dev("other@b");
+        who.user_id += 1;
+        let mut other = ar("g", "c", now_unix() + 300);
+        other.identity = Arc::new(who);
+        s.put_code("d".into(), other.clone(), 0).unwrap();
+        assert_eq!(s.issue(("o".into(), Arc::new(other)), None), Ok(()));
+    }
+
+    #[test]
+    fn expired_codes_do_not_count_toward_the_limit() {
+        let s = TokenStore::default();
+        for i in 0..MAX_CODES_PER_SUBJECT {
+            s.put_code(
+                format!("c{i}"),
+                ar(&format!("f{i}"), "c", now_unix() - 1),
+                0,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.put_code("live".into(), ar("fx", "c", now_unix() + 300), 0),
+            Ok(())
+        );
+        assert!(s.take_code("live").is_some());
+        assert_eq!(
+            s.put_code("next".into(), ar("fy", "c", now_unix() + 300), 0),
+            Ok(())
+        );
     }
 
     #[test]

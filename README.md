@@ -36,7 +36,7 @@ codes that expire, POST `/authorize`, cross-origin DCR and others). See
 > Status: experimental, the same as upstream. A test on a k3s cluster passed
 > from end to end. Headlamp was the relying party and kube-apiserver accepted
 > the tokens ([Headlamp in docs/kubernetes.md](docs/kubernetes.md#headlamp-verified)).
-> The test suite has 103 tests and covers approximately 93% of the lines. CI
+> The test suite has 106 tests and covers approximately 93% of the lines. CI
 > builds the images at `ghcr.io/abrar-uddin/tsidp-rust` for amd64 and arm64.
 
 ## Quick start (Docker Compose)
@@ -215,7 +215,7 @@ makes. The defaults are set for this condition.
   calls. `/introspect` shows such a caller only its own tokens. Other tokens
   show `{"active": false}`.
 * **Limits.** tsidp keeps a maximum of 100 pending codes for each user, 10 000
-  pending codes in total and 100 000 live access tokens. It accepts a maximum
+  pending codes in total and 100 000 live access tokens (1 000 for each user). It accepts a maximum
   of 1 000 dynamically registered clients and 20 redirect URIs for each
   client. A URI has a maximum of 2 048 bytes. A client name has a maximum of
   200 characters and no control characters. Over a code, token or DCR limit,
@@ -254,6 +254,12 @@ makes. The defaults are set for this condition.
   `tcp:443` to the tsidp node. To check this, run the command below from a
   second device. The connection must fail:
   `curl -H 'X-Forwarded-For: <admin ip>' http://<idp tailnet ip>:8443/clients`.
+* A person who has a used authorization code can send it again. This revokes
+  the tokens of that login, and the user must log in again. tsidp does this
+  before it checks the client credentials.
+* A change to one client (delete, new secret, new redirect URIs) stops each
+  login that is in progress at that moment, for all clients. The user must
+  start the login again.
 * A registered client with valid credentials can exchange or introspect each
   live token that it holds. Only callers without credentials are bound to
   their own tokens.

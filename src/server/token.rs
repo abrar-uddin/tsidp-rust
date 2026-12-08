@@ -666,7 +666,7 @@ async fn token_exchange(
         "access_token": new_token,
         "issued_token_type": TOKEN_TYPE_ACCESS,
         "token_type": "Bearer",
-        "expires_in": state.cfg.access_token_ttl,
+        "expires_in": exp - now,
     });
     if let Some(requested) = form.get("scope") {
         if requested != scopes {

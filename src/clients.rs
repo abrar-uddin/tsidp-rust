@@ -302,6 +302,18 @@ impl ClientRegistry {
         .map(|_| ())
     }
 
+    pub async fn insert_dynamic(&self, client: Client) -> anyhow::Result<bool> {
+        self.commit(|map| {
+            let registered = map.values().filter(|c| c.dynamically_registered).count();
+            if registered >= MAX_DCR_CLIENTS {
+                return false;
+            }
+            map.insert(client.id.clone(), client);
+            true
+        })
+        .await
+    }
+
     pub async fn update(&self, id: &str, f: impl FnOnce(&mut Client)) -> anyhow::Result<bool> {
         self.commit(|map| map.get_mut(id).map(f).is_some()).await
     }
@@ -472,6 +484,22 @@ mod write_order_tests {
         let mut c = Client::new(id, vec!["https://app/cb".into()], false);
         c.id = id.into();
         c
+    }
+
+    #[tokio::test]
+    async fn dynamic_registration_stops_at_the_limit() {
+        let reg = ClientRegistry::new(Arc::new(crate::store::MemoryStore::default()));
+        for i in 0..MAX_DCR_CLIENTS {
+            let mut c = Client::new(&format!("c{i}"), vec!["https://a/cb".into()], true);
+            c.dynamically_registered = true;
+            reg.clients.write().insert(c.id.clone(), c);
+        }
+        let mut extra = Client::new("extra", vec!["https://a/cb".into()], true);
+        extra.dynamically_registered = true;
+        assert!(!reg.insert_dynamic(extra).await.unwrap());
+        let manual = Client::new("manual", vec!["https://a/cb".into()], true);
+        reg.insert(manual).await.unwrap();
+        assert_eq!(reg.list().len(), MAX_DCR_CLIENTS + 1);
     }
 
     #[tokio::test]
