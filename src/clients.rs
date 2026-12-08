@@ -195,9 +195,9 @@ fn is_loopback_host(u: &url::Url) -> bool {
     }
 }
 
-/// In-memory registry persisted through a [`StateStore`].
 pub struct ClientRegistry {
     clients: RwLock<HashMap<String, Client>>,
+    writes: tokio::sync::Mutex<()>,
     store: Arc<dyn StateStore>,
 }
 
@@ -205,39 +205,44 @@ impl ClientRegistry {
     pub fn new(store: Arc<dyn StateStore>) -> Self {
         ClientRegistry {
             clients: RwLock::new(HashMap::new()),
+            writes: tokio::sync::Mutex::new(()),
             store,
         }
     }
 
-    /// Load from the store, migrating legacy entries if needed.
     pub async fn load(&self) -> anyhow::Result<usize> {
         let Some(bytes) = self.store.get(CLIENTS_KEY).await? else {
             return Ok(0);
         };
-        let mut map: HashMap<String, Client> = serde_json::from_slice(&bytes)
+        let map: HashMap<String, Client> = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow::anyhow!("{} is not a valid clients file: {e}", CLIENTS_KEY))?;
-        let mut migrated = false;
-        for c in map.values_mut() {
-            migrated |= c.normalise();
-        }
         let n = map.len();
+        let migrate = map.values().any(|c| c.clone().normalise());
         *self.clients.write() = map;
-        if migrated {
+        if migrate {
             tracing::info!("migrated clients with a single redirect_uri to redirect_uris");
-            self.persist().await?;
+            self.commit(|_| true).await?;
         }
         Ok(n)
     }
 
-    async fn persist(&self) -> anyhow::Result<()> {
-        let bytes = {
-            let mut snapshot = self.clients.read().clone();
-            for c in snapshot.values_mut() {
-                c.normalise();
-            }
-            serde_json::to_vec_pretty(&snapshot)?
-        };
-        self.store.put(CLIENTS_KEY, &bytes).await
+    async fn commit(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, Client>) -> bool,
+    ) -> anyhow::Result<bool> {
+        let _turn = self.writes.lock().await;
+        let mut next = self.clients.read().clone();
+        if !change(&mut next) {
+            return Ok(false);
+        }
+        for c in next.values_mut() {
+            c.normalise();
+        }
+        self.store
+            .put(CLIENTS_KEY, &serde_json::to_vec_pretty(&next)?)
+            .await?;
+        *self.clients.write() = next;
+        Ok(true)
     }
 
     pub fn get(&self, id: &str) -> Option<Client> {
@@ -259,29 +264,20 @@ impl ClientRegistry {
     }
 
     pub async fn insert(&self, client: Client) -> anyhow::Result<()> {
-        self.clients.write().insert(client.id.clone(), client);
-        self.persist().await
+        self.commit(|map| {
+            map.insert(client.id.clone(), client);
+            true
+        })
+        .await
+        .map(|_| ())
     }
 
-    /// Apply `f` to an existing client and persist. Returns false if absent.
     pub async fn update(&self, id: &str, f: impl FnOnce(&mut Client)) -> anyhow::Result<bool> {
-        {
-            let mut map = self.clients.write();
-            let Some(c) = map.get_mut(id) else {
-                return Ok(false);
-            };
-            f(c);
-        }
-        self.persist().await?;
-        Ok(true)
+        self.commit(|map| map.get_mut(id).map(f).is_some()).await
     }
 
     pub async fn delete(&self, id: &str) -> anyhow::Result<bool> {
-        let removed = self.clients.write().remove(id).is_some();
-        if removed {
-            self.persist().await?;
-        }
-        Ok(removed)
+        self.commit(|map| map.remove(id).is_some()).await
     }
 }
 
@@ -381,5 +377,126 @@ mod more_tests {
         assert_eq!(public.token_endpoint_auth_method, AUTH_METHOD_NONE);
         assert!(validate_redirect_uri("http://", false).is_err());
         assert!(validate_redirect_uri("https://host.example/cb?x=1", false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod write_order_tests {
+    use super::*;
+    use crate::store::MemoryStore;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct SlowFirstPut {
+        inner: MemoryStore,
+        first_started: tokio::sync::Notify,
+        release_first: tokio::sync::Notify,
+        seen_first: AtomicBool,
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StateStore for SlowFirstPut {
+        async fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, data: &[u8]) -> anyhow::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                anyhow::bail!("backend is read-only");
+            }
+            if !self.seen_first.swap(true, Ordering::SeqCst) {
+                self.first_started.notify_one();
+                self.release_first.notified().await;
+            }
+            self.inner.put(key, data).await
+        }
+        async fn check_writable(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "slow".into()
+        }
+    }
+
+    async fn persisted_ids(store: &SlowFirstPut) -> Vec<String> {
+        let bytes = store.get(CLIENTS_KEY).await.unwrap().unwrap_or_else(|| b"{}".to_vec());
+        let map: HashMap<String, Client> = serde_json::from_slice(&bytes).unwrap();
+        let mut ids: Vec<String> = map.into_keys().collect();
+        ids.sort();
+        ids
+    }
+
+    fn memory_ids(reg: &ClientRegistry) -> Vec<String> {
+        let mut ids: Vec<String> = reg.list().into_iter().map(|c| c.id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn client(id: &str) -> Client {
+        let mut c = Client::new(id, vec!["https://app/cb".into()], false);
+        c.id = id.into();
+        c
+    }
+
+    #[tokio::test]
+    async fn two_writes_at_the_same_time_are_both_persisted() {
+        let store = Arc::new(SlowFirstPut::default());
+        let reg = Arc::new(ClientRegistry::new(store.clone()));
+        let first = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.insert(client("x")).await }
+        });
+        store.first_started.notified().await;
+        let second = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.insert(client("y")).await }
+        });
+        tokio::task::yield_now().await;
+        store.release_first.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(memory_ids(&reg), ["x", "y"]);
+        assert_eq!(persisted_ids(&store).await, ["x", "y"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_not_undone_by_a_slower_earlier_write() {
+        let store = Arc::new(SlowFirstPut::default());
+        store.seen_first.store(true, Ordering::SeqCst);
+        let reg = Arc::new(ClientRegistry::new(store.clone()));
+        reg.insert(client("a")).await.unwrap();
+        reg.insert(client("b")).await.unwrap();
+        store.seen_first.store(false, Ordering::SeqCst);
+        let rotate = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.update("b", |c| c.secret = "new".into()).await }
+        });
+        store.first_started.notified().await;
+        let delete = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.delete("a").await }
+        });
+        tokio::task::yield_now().await;
+        store.release_first.notify_one();
+        assert!(rotate.await.unwrap().unwrap());
+        assert!(delete.await.unwrap().unwrap());
+        assert_eq!(memory_ids(&reg), ["b"]);
+        assert_eq!(persisted_ids(&store).await, ["b"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_changes_neither_memory_nor_the_store() {
+        let store = Arc::new(SlowFirstPut::default());
+        store.seen_first.store(true, Ordering::SeqCst);
+        let reg = ClientRegistry::new(store.clone());
+        reg.insert(client("a")).await.unwrap();
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(reg.insert(client("x")).await.is_err());
+        assert!(reg.delete("a").await.is_err());
+        assert!(reg.update("a", |c| c.name = "renamed".into()).await.is_err());
+        assert_eq!(memory_ids(&reg), ["a"]);
+        assert_eq!(reg.get("a").unwrap().name, "a");
+        assert_eq!(persisted_ids(&store).await, ["a"]);
     }
 }
