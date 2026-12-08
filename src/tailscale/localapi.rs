@@ -204,15 +204,12 @@ impl LocalApi {
     pub async fn set_serve_config(
         &self,
         cfg: &Value,
-        etag: Option<&str>,
+        etag: &str,
     ) -> Result<(), LocalApiError> {
         let path = "/localapi/v0/serve-config";
-        let mut headers = Vec::new();
-        if let Some(e) = etag {
-            if let Ok(v) = HeaderValue::from_str(e) {
-                headers.push((HeaderName::from_static("if-match"), v));
-            }
-        }
+        let if_match = HeaderValue::from_str(etag)
+            .map_err(|e| LocalApiError::Transport(format!("serve-config ETag is not a valid header value: {e}")))?;
+        let headers = [(HeaderName::from_static("if-match"), if_match)];
         let body = serde_json::to_vec(cfg).map_err(|e| LocalApiError::Transport(e.to_string()))?;
         let r = self
             .request(Method::POST, path, Some(body), &headers)

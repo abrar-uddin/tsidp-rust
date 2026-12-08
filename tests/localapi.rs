@@ -55,7 +55,7 @@ async fn status_whois_and_serve_config_roundtrip() {
     let (cur, etag) = api.get_serve_config().await.unwrap();
     assert!(cur.as_object().unwrap().is_empty());
     assert_eq!(etag.as_deref(), Some("\"1\""));
-    api.set_serve_config(&json!({"TCP": {"443": {"HTTPS": true}}}), etag.as_deref())
+    api.set_serve_config(&json!({"TCP": {"443": {"HTTPS": true}}}), etag.as_deref().unwrap())
         .await
         .unwrap();
     let (cur, etag2) = api.get_serve_config().await.unwrap();
@@ -63,7 +63,7 @@ async fn status_whois_and_serve_config_roundtrip() {
     assert_eq!(etag2.as_deref(), Some("\"2\""));
     // stale etag is rejected by tailscaled
     let err = api
-        .set_serve_config(&json!({}), Some("\"1\""))
+        .set_serve_config(&json!({}), "\"1\"")
         .await
         .unwrap_err();
     assert_eq!(err.status(), Some(StatusCode::PRECONDITION_FAILED));
@@ -407,4 +407,41 @@ async fn direct_requests_without_proxy_headers() {
     poll_link_once(&state).await;
     let resp = tailnet_router(state).oneshot(no_xff("/")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn link_loop_restores_a_serve_config_that_another_writer_replaced() {
+    let mock = MockLocalApi::start().await;
+    let state = state_for(cfg_for(&mock)).await;
+    assert!(poll_link_once(&state).await);
+    assert_eq!(
+        mock.state.lock().serve["Web"]["idp.tn.ts.net:443"]["Handlers"]["/"]["Proxy"],
+        "http://127.0.0.1:8443"
+    );
+    {
+        let mut st = mock.state.lock();
+        st.serve = json!({"TCP": {"80": {"HTTP": true}}});
+        st.etag += 1;
+    }
+    assert!(poll_link_once(&state).await);
+    let serve = mock.state.lock().serve.clone();
+    assert_eq!(
+        serve["Web"]["idp.tn.ts.net:443"]["Handlers"]["/"]["Proxy"],
+        "http://127.0.0.1:8443"
+    );
+    assert_eq!(serve["TCP"]["80"]["HTTP"], true, "the other writer's entry is kept");
+}
+
+#[tokio::test]
+async fn link_loop_does_not_write_a_serve_config_without_an_etag() {
+    let mock = MockLocalApi::start().await;
+    mock.state.lock().omit_etag = true;
+    let state = state_for(cfg_for(&mock)).await;
+    assert!(poll_link_once(&state).await, "readiness does not depend on serve config");
+    assert!(state.link.read().serve_config.clone().unwrap().is_err());
+    assert!(mock.state.lock().serve.is_null());
+    assert!(
+        !mock.state.lock().requests.iter().any(|(m, p, _)| m == "POST" && p.ends_with("serve-config")),
+        "no write was sent"
+    );
 }
