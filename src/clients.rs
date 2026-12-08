@@ -411,6 +411,9 @@ mod write_order_tests {
             }
             self.inner.put(key, data).await
         }
+        async fn put_new(&self, key: &str, data: &[u8]) -> anyhow::Result<bool> {
+            self.inner.put_new(key, data).await
+        }
         async fn check_writable(&self) -> anyhow::Result<()> {
             Ok(())
         }

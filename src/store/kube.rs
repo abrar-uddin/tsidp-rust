@@ -147,6 +147,8 @@ impl KubeSecretStore {
     }
 }
 
+const PUT_NEW_ATTEMPTS: usize = 5;
+
 #[async_trait]
 impl StateStore for KubeSecretStore {
     async fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
@@ -186,6 +188,51 @@ impl StateStore for KubeSecretStore {
             ));
         }
         Ok(())
+    }
+
+    async fn put_new(&self, key: &str, data: &[u8]) -> anyhow::Result<bool> {
+        for _ in 0..PUT_NEW_ATTEMPTS {
+            let secret = match self.fetch().await? {
+                Some(s) => s,
+                None => {
+                    self.create_empty().await?;
+                    continue;
+                }
+            };
+            if secret.get("data").and_then(|d| d.get(key)).is_some_and(|v| !v.is_null()) {
+                return Ok(false);
+            }
+            let version = secret["metadata"]["resourceVersion"].clone();
+            let patch = json!({
+                "metadata": {"resourceVersion": version},
+                "data": {key: base64::engine::general_purpose::STANDARD.encode(data)}
+            });
+            let resp = self
+                .client
+                .patch(self.secret_url())
+                .bearer_auth(self.token()?)
+                .header("Content-Type", "application/merge-patch+json")
+                .body(patch.to_string())
+                .send()
+                .await?;
+            match resp.status().as_u16() {
+                s if (200..300).contains(&s) => return Ok(true),
+                409 => continue,
+                s => {
+                    return Err(anyhow::anyhow!(
+                        "patching secret {}/{} failed: {s} {}",
+                        self.namespace,
+                        self.name,
+                        resp.text().await.unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        Err(anyhow::anyhow!(
+            "secret {}/{} changed {PUT_NEW_ATTEMPTS} times during the write of {key}",
+            self.namespace,
+            self.name
+        ))
     }
 
     async fn check_writable(&self) -> anyhow::Result<()> {

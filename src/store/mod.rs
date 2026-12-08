@@ -18,6 +18,7 @@ pub use kube::KubeSecretStore;
 pub trait StateStore: Send + Sync {
     async fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>>;
     async fn put(&self, key: &str, data: &[u8]) -> anyhow::Result<()>;
+    async fn put_new(&self, key: &str, data: &[u8]) -> anyhow::Result<bool>;
     /// Fail fast at startup if the backend cannot be written to.
     async fn check_writable(&self) -> anyhow::Result<()>;
     fn describe(&self) -> String;
@@ -38,6 +39,15 @@ impl StateStore for MemoryStore {
     async fn put(&self, key: &str, data: &[u8]) -> anyhow::Result<()> {
         self.data.lock().insert(key.to_string(), data.to_vec());
         Ok(())
+    }
+
+    async fn put_new(&self, key: &str, data: &[u8]) -> anyhow::Result<bool> {
+        let mut map = self.data.lock();
+        if map.contains_key(key) {
+            return Ok(false);
+        }
+        map.insert(key.to_string(), data.to_vec());
+        Ok(true)
     }
 
     async fn check_writable(&self) -> anyhow::Result<()> {

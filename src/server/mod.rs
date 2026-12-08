@@ -150,26 +150,7 @@ impl AppState {
             }
         };
 
-        let key = match store.get(KEY_FILE).await? {
-            Some(bytes) => match SigningKey::from_json(&bytes) {
-                Ok(k) => {
-                    tracing::info!(kid = k.kid, "loaded signing key");
-                    k
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "existing {KEY_FILE} is unreadable; generating a new signing key (existing tokens will stop verifying)");
-                    let k = SigningKey::generate()?;
-                    store.put(KEY_FILE, &k.to_json()?).await?;
-                    k
-                }
-            },
-            None => {
-                let k = SigningKey::generate()?;
-                store.put(KEY_FILE, &k.to_json()?).await?;
-                tracing::info!(kid = k.kid, "generated new RSA signing key");
-                k
-            }
-        };
+        let key = load_or_create_key(store.as_ref()).await?;
 
         let clients = ClientRegistry::new(store.clone());
         let n = clients.load().await?;
@@ -509,6 +490,35 @@ async fn cleanup_task(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiv
     }
 }
 
+pub async fn load_or_create_key(store: &dyn StateStore) -> anyhow::Result<SigningKey> {
+    if let Some(bytes) = store.get(KEY_FILE).await? {
+        match SigningKey::from_json(&bytes) {
+            Ok(k) => {
+                tracing::info!(kid = k.kid, "loaded signing key");
+                return Ok(k);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "existing {KEY_FILE} is unreadable; generating a new signing key (existing tokens will stop verifying)");
+                let k = SigningKey::generate()?;
+                store.put(KEY_FILE, &k.to_json()?).await?;
+                return Ok(k);
+            }
+        }
+    }
+    let k = SigningKey::generate()?;
+    if store.put_new(KEY_FILE, &k.to_json()?).await? {
+        tracing::info!(kid = k.kid, "generated new RSA signing key");
+        return Ok(k);
+    }
+    let bytes = store
+        .get(KEY_FILE)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("{KEY_FILE} was written by another process and then removed"))?;
+    let k = SigningKey::from_json(&bytes)?;
+    tracing::info!(kid = k.kid, "another process wrote the signing key first; loaded it");
+    Ok(k)
+}
+
 /// Keep the tailscaled link healthy until shutdown.
 async fn link_task(state: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<bool>) {
     let started = std::time::Instant::now();
@@ -588,15 +598,12 @@ pub async fn ensure_serve_config(state: &AppState) {
         return;
     }
     let Some(api) = &state.localapi else { return };
-    if state
+    let was_ok = state
         .link
         .read()
         .serve_config
         .as_ref()
-        .is_some_and(|r| r.is_ok())
-    {
-        return;
-    }
+        .is_some_and(|r| r.is_ok());
     let Some(issuer) = state.issuer() else { return };
     let Some(local_port) = state.cfg.listen_port() else {
         tracing::warn!(listen = %state.cfg.listen, "cannot determine local port for serve config");
@@ -611,21 +618,28 @@ pub async fn ensure_serve_config(state: &AppState) {
             local_port,
             state.cfg.funnel,
         ) {
-            None => Ok("already configured".to_string()),
+            None => Ok(None),
             Some(next) => {
-                api.set_serve_config(&next, etag.as_deref()).await?;
-                Ok(format!(
+                let etag = etag.ok_or_else(|| {
+                    crate::tailscale::LocalApiError::Transport(
+                        "the serve-config reply has no ETag, so a safe write is not possible; set TS_SERVE_CONFIG on the sidecar".to_string(),
+                    )
+                })?;
+                api.set_serve_config(&next, &etag).await?;
+                Ok(Some(format!(
                     "configured https://{}:{} -> http://127.0.0.1:{local_port} (funnel={})",
                     issuer.host,
                     state.cfg.issuer_port(),
                     state.cfg.funnel
-                ))
+                )))
             }
         }
     }
     .await;
     match &result {
-        Ok(msg) => tracing::info!(%msg, "tailscale serve"),
+        Ok(Some(msg)) => tracing::info!(%msg, "tailscale serve"),
+        Ok(None) if !was_ok => tracing::info!("tailscale serve is already configured"),
+        Ok(None) => {}
         Err(e) => {
             let e: &crate::tailscale::LocalApiError = e;
             state.metrics.localapi_failed();
@@ -636,7 +650,11 @@ pub async fn ensure_serve_config(state: &AppState) {
             }
         }
     }
-    state.link.write().serve_config = Some(result.map_err(|e| e.to_string()));
+    state.link.write().serve_config = Some(
+        result
+            .map(|wrote| wrote.unwrap_or_else(|| "already configured".to_string()))
+            .map_err(|e| e.to_string()),
+    );
 }
 
 async fn shutdown_signal() {
