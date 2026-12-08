@@ -15,9 +15,15 @@
 (* the writes lock.  So a request is three steps: begin (lock, clone,      *)
 (* change), the backend write, and apply (memory, unlock, reply).          *)
 (*                                                                         *)
+(* Since d9ef5fd, when store.put returns an error, commit calls resync     *)
+(* with the writes lock still held.  resync awaits store.get of the        *)
+(* clients key.  If the read works, memory becomes the stored map.  If it  *)
+(* fails, memory stays as it was and a warning is logged.  So a failed     *)
+(* request is: begin, the failed write, then the resync read.              *)
+(*                                                                         *)
 (* Mutant = TRUE is the code before 1ed237b: no writes lock, memory is     *)
 (* changed first under the map lock, then persist clones the map, then     *)
-(* store.put runs with no lock held.                                       *)
+(* store.put runs with no lock held, and a failed put has no resync.       *)
 (*                                                                         *)
 (* FileStore.put writes a temp file and renames it over the clients file;  *)
 (* the rename is the one step that changes what is persisted.             *)
@@ -37,9 +43,10 @@ CONSTANTS
     CanFail,       \* TRUE: store.put can return an error before it writes
     LostReply,     \* TRUE: store.put can write and still return an error
                    \* (the PATCH lands, the reply times out)
-    Mutant         \* FALSE is the code today.  TRUE removes the writes lock
+    ReadCanFail,   \* TRUE: the store.get in resync can return an error
+    Mutant        \* FALSE is the code today.  TRUE removes the writes lock
                    \* in commit and changes memory before the backend write,
-                   \* as the code before 1ed237b did.
+                   \* as the code before 1ed237b did.  It has no resync.
 
 VARIABLES
     mem,           \* ClientRegistry.clients: id -> value, or Absent
@@ -70,7 +77,7 @@ TypeOK ==
     /\ mem \in Map
     /\ disk \in Map
     /\ lock \in Requests \cup {None}
-    /\ pc \in [Requests -> {"idle", "mutated", "snapped", "written", "done", "failed"}]
+    /\ pc \in [Requests -> {"idle", "mutated", "snapped", "written", "resync", "done", "failed"}]
     /\ snap \in [Requests -> Map \cup {NoOp}]
     /\ op \in [Requests -> Ops]
     /\ createdAck \subseteq Ids
@@ -103,12 +110,12 @@ Unlock(r) == lock' = IF lock = r THEN None ELSE lock
 
 (***************************************************************************)
 (* Code today (Mutant = FALSE), step 1: commit takes the writes lock       *)
-(* (clients.rs line 233), clones the map under the read lock (line 234)    *)
-(* and applies the change to the clone (line 235).  No await between the   *)
+(* (clients.rs line 261), clones the map under the read lock (line 262)    *)
+(* and applies the change to the clone (line 263).  No await between the   *)
 (* lock and the change, and nothing else writes the map, so one step.      *)
 (***************************************************************************)
 
-\* clients.rs ClientRegistry::insert line 266, called from
+\* clients.rs ClientRegistry::insert line 313, called from
 \* registration.rs register (DCR) and clients_new, and ui.rs new_client.
 BeginCreate(r) ==
     /\ ~Mutant
@@ -120,7 +127,7 @@ BeginCreate(r) ==
     /\ pc' = [pc EXCEPT ![r] = "snapped"]
     /\ UNCHANGED <<mem, disk, createdAck, deletedAck, removed, failed>>
 
-\* clients.rs ClientRegistry::update line 276, called from
+\* clients.rs ClientRegistry::update line 322, called from
 \* registration.rs client_rotate_secret and ui.rs edit_client (save,
 \* regenerate_secret).  The client is present: f changes it in the clone.
 BeginUpdate(r, id) ==
@@ -134,7 +141,7 @@ BeginUpdate(r, id) ==
     /\ pc' = [pc EXCEPT ![r] = "snapped"]
     /\ UNCHANGED <<mem, disk, createdAck, deletedAck, removed, failed>>
 
-\* clients.rs ClientRegistry::delete line 280, called from
+\* clients.rs ClientRegistry::delete line 326, called from
 \* registration.rs client_by_id (DELETE) and ui.rs edit_client (delete).
 BeginDelete(r, id) ==
     /\ ~Mutant
@@ -147,7 +154,7 @@ BeginDelete(r, id) ==
     /\ pc' = [pc EXCEPT ![r] = "snapped"]
     /\ UNCHANGED <<mem, disk, createdAck, deletedAck, removed, failed>>
 
-\* clients.rs commit lines 235-237 (change returns false), or the
+\* clients.rs commit lines 263-264 (change returns false), or the
 \* handler's earlier clients.get: the client is gone.  Returns not found or
 \* Ok(false) with no write.  Today the lock is taken and dropped in this
 \* step; the old code took no lock.
@@ -161,7 +168,7 @@ MissingClient(r, id) ==
 
 (***************************************************************************)
 (* Code today, step 2: store.put(...).await with the writes lock held      *)
-(* (clients.rs lines 241-243).                                             *)
+(* (clients.rs lines 269-272).                                             *)
 (***************************************************************************)
 
 \* file.rs FileStore::put line 43 (rename) or kube.rs KubeSecretStore::put
@@ -176,7 +183,7 @@ Write(r) ==
 
 (***************************************************************************)
 (* Code today, step 3: the put returned Ok.  commit replaces the map       *)
-(* (clients.rs line 244) with no await before it, drops the writes lock    *)
+(* (clients.rs line 277) with no await before it, drops the writes lock    *)
 (* and the handler returns success.                                        *)
 (***************************************************************************)
 
@@ -246,31 +253,54 @@ OldCommit(r) ==
 (***************************************************************************)
 
 \* file.rs FileStore::put lines 35-49 or kube.rs KubeSecretStore::put
-\* lines 168-190 returns an error before anything is written.  Today the
-\* ? on clients.rs line 243 returns before line 244, so memory is
-\* unchanged, and the lock guard drops.  In the old code memory already
-\* had the change.  The handler reports failure.
+\* lines 168-190 returns an error before anything is written.  Today
+\* clients.rs line 269 takes the error branch and line 274 calls resync
+\* with the writes lock held; memory is unchanged so far.  In the old code
+\* memory already had the change, no resync ran, and the handler reported
+\* failure.
 WriteFails(r) ==
     /\ CanFail
     /\ pc[r] = "snapped"
     /\ failed' = failed \cup {r}
-    /\ Unlock(r)
-    /\ pc' = [pc EXCEPT ![r] = "failed"]
-    /\ UNCHANGED <<mem, disk, snap, op, createdAck, deletedAck, removed>>
+    /\ pc' = [pc EXCEPT ![r] = IF Mutant THEN "failed" ELSE "resync"]
+    /\ UNCHANGED <<mem, disk, lock, snap, op, createdAck, deletedAck, removed>>
 
 \* kube.rs KubeSecretStore::put: the PATCH reached the API server but the
 \* reply was lost (reqwest timeout of 15 s, kube.rs line 70).  The map is
-\* persisted and put returns an error.  Today memory is not changed and
-\* the lock guard drops.  The handler reports failure.
+\* persisted and put returns an error.  Today memory is not changed yet and
+\* clients.rs line 274 calls resync with the writes lock held.  In the old
+\* code the handler reported failure here.
 CommitUnacked(r) ==
     /\ LostReply
     /\ pc[r] = "snapped"
     /\ disk' = snap[r]
     /\ IF Mutant THEN UNCHANGED removed ELSE RemovedOnWrite(r)
     /\ failed' = failed \cup {r}
+    /\ pc' = [pc EXCEPT ![r] = IF Mutant THEN "failed" ELSE "resync"]
+    /\ UNCHANGED <<mem, lock, snap, op, createdAck, deletedAck>>
+
+\* clients.rs ClientRegistry::resync lines 282-288: store.get (file.rs
+\* FileStore::get line 27, kube.rs KubeSecretStore::get line 154) returns
+\* the stored map and memory becomes that map (line 288).  Then commit
+\* returns the put error on line 275, the writes lock guard drops and the
+\* handler reports failure.
+Resync(r) ==
+    /\ pc[r] = "resync"
+    /\ mem' = disk
     /\ Unlock(r)
     /\ pc' = [pc EXCEPT ![r] = "failed"]
-    /\ UNCHANGED <<mem, snap, op, createdAck, deletedAck>>
+    /\ UNCHANGED <<disk, snap, op, createdAck, deletedAck, removed, failed>>
+
+\* clients.rs ClientRegistry::resync lines 282-292: store.get returns an
+\* error (line 285), memory stays as it was and a warning is logged
+\* (line 289).  Then commit returns the put error, the lock drops and the
+\* handler reports failure.
+ResyncFails(r) ==
+    /\ ReadCanFail
+    /\ pc[r] = "resync"
+    /\ Unlock(r)
+    /\ pc' = [pc EXCEPT ![r] = "failed"]
+    /\ UNCHANGED <<mem, disk, snap, op, createdAck, deletedAck, removed, failed>>
 
 Finished(r) == pc[r] \in {"done", "failed"}
 
@@ -294,6 +324,8 @@ Next ==
     \/ \E r \in Requests : OldCommit(r)
     \/ \E r \in Requests : WriteFails(r)
     \/ \E r \in Requests : CommitUnacked(r)
+    \/ \E r \in Requests : Resync(r)
+    \/ \E r \in Requests : ResyncFails(r)
     \/ AllDone
 
 Spec == Init /\ [][Next]_vars

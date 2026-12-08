@@ -1,11 +1,14 @@
 ClientStore ClientStore pass
 ClientStore ClientStoreMutant fail
-ClientStore ClientStoreLostReply fail
+ClientStore ClientStoreLostReply pass
+ClientStore ClientStoreLostReplyNoRead fail
 KeyInit KeyInit pass
 KeyInit KeyInitMutant fail
+KeyInit KeyInitUnreadable pass
 ServeLink ServeLink pass
 ServeLink ServeLinkMutant fail
 TokenFamily TokenFamily pass
 TokenFamily TokenFamilyMutant fail
 AuthCode AuthCode pass
 AuthCode AuthCodeMutant fail
+AuthCode AuthCodeReplayMutant fail

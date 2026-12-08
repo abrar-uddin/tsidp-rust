@@ -15,7 +15,8 @@
 (*                                                                         *)
 (* Each action names the code it stands for.  When that code changes,      *)
 (* change the action to match before trusting a result.  The model         *)
-(* describes commit b450a31 (put_new).                                     *)
+(* describes commit d9ef5fd: put_new for a first key, and a refusal to    *)
+(* start on a stored key that from_json rejects.                           *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -24,10 +25,12 @@ CONSTANTS
     MaxCrashes,    \* how many times each process may crash and start again
     UnreadableAtStart, \* TRUE: oidc-key.json exists but fails from_json
                    \* (disk damage, an older format).  FALSE: a fresh install.
-    Mutant         \* FALSE is the code today.  TRUE removes the put_new check
-                   \* (hard_link fails on an existing file, PATCH carries the
+    Mutant         \* FALSE is the code today.  TRUE removes two checks, as the
+                   \* code before b450a31 did: the put_new check (hard_link
+                   \* fails on an existing file, PATCH carries the
                    \* resourceVersion), so the first key write overwrites with
-                   \* put, as the code before b450a31 did.
+                   \* put; and the refusal on an unreadable key (mod.rs:503),
+                   \* so that key is replaced with a new one through put.
 
 VARIABLES
     backend,       \* "file" (--state-backend file) or "kube" (kubernetes)
@@ -57,8 +60,10 @@ Partial == MaxKey + 1     \* a file whose write_all or sync_all has not finished
 Unreadable == MaxKey + 2  \* a complete file that SigningKey::from_json rejects
 PutNewAttempts == 5       \* kube.rs PUT_NEW_ATTEMPTS
 
-PcValues == {"start", "ckCreate", "load", "gen", "genPut",
-             \* put (unreadable key, or every write when Mutant)
+PcValues == {"start", "ckCreate", "load", "gen",
+             \* Mutant only: generate, then put over an unreadable key
+             "genPut",
+             \* put (Mutant only)
              "wtmpOpen", "wtmpSync", "rename",
              "putFetch", "putCreate", "patch",
              \* put_new
@@ -66,7 +71,9 @@ PcValues == {"start", "ckCreate", "load", "gen", "genPut",
              "nFetch", "nCreate", "nPatch",
              \* put_new returned false
              "reload",
-             "serving", "failed"}
+             \* "refused": the stored key is unreadable and the process exits
+             \* without a write.  "failed": a startup error of any other kind.
+             "serving", "refused", "failed"}
 
 TypeOK ==
     /\ backend \in {"file", "kube"}
@@ -130,20 +137,22 @@ CreateEmptyAtStart(p) ==
                    adoptOk>>
 
 (***************************************************************************)
-(* load_or_create_key: server/mod.rs:493-520                               *)
+(* load_or_create_key: server/mod.rs:496-522                               *)
 (***************************************************************************)
 
-\* mod.rs:494 store.get(KEY_FILE): file.rs FileStore::get (tokio::fs::read)
+\* mod.rs:497 store.get(KEY_FILE): file.rs FileStore::get (tokio::fs::read)
 \* or kube.rs KubeSecretStore::get (fetch, then data["oidc-key.json"]).
-\* A readable key is used (mod.rs:496-498).  An unreadable one goes to the
-\* put path (mod.rs:500-503).  No key goes to the put_new path (mod.rs:508).
+\* A readable key is used (mod.rs:499-502).  An unreadable one is an Err
+\* (mod.rs:503-505): build fails and the process exits with the stored
+\* bytes left as they are.  Mutant generates and puts instead.  No key goes
+\* to the put_new path (mod.rs:508).
 LoadKey(p) ==
     /\ pc[p] = "load"
     /\ CASE stored \in KeyIds ->
               /\ mem' = [mem EXCEPT ![p] = stored]
               /\ Goto(p, "serving")
          [] stored = Unreadable ->
-              /\ Goto(p, "genPut")
+              /\ Goto(p, IF Mutant THEN "genPut" ELSE "refused")
               /\ UNCHANGED mem
          [] stored = NoKey ->
               /\ Goto(p, "gen")
@@ -151,9 +160,9 @@ LoadKey(p) ==
     /\ UNCHANGED <<backend, secretExists, rv, stored, tmp, seen, attempts,
                    nextKey, crashes, adoptOk>>
 
-\* keys.rs SigningKey::generate at mod.rs:502 ("genPut") or mod.rs:508
-\* ("gen").  Local work with no await.  Then mod.rs:503 store.put or
-\* mod.rs:509 store.put_new begins.  Mutant sends "gen" to put as well.
+\* keys.rs SigningKey::generate at mod.rs:508.  Local work with no await.
+\* Then mod.rs:509 store.put_new begins.  Mutant sends both "gen" and
+\* "genPut" (the old unreadable-key branch) to store.put instead.
 Generate(p) ==
     /\ pc[p] \in {"gen", "genPut"}
     /\ mem' = [mem EXCEPT ![p] = nextKey]
@@ -167,9 +176,9 @@ Generate(p) ==
     /\ UNCHANGED <<backend, secretExists, rv, stored, tmp, seen, crashes,
                    adoptOk>>
 
-\* mod.rs:513-517: put_new returned false.  store.get(KEY_FILE), then
-\* SigningKey::from_json.  No key is an Err (mod.rs:516), and so is an
-\* unreadable key (mod.rs:517): build fails.
+\* mod.rs:513-516: put_new returned false.  store.get(KEY_FILE), then
+\* SigningKey::from_json.  No key is an Err (mod.rs:513-515), and so is an
+\* unreadable key (mod.rs:516): build fails.
 Reload(p) ==
     /\ pc[p] = "reload"
     /\ IF stored \in KeyIds
@@ -182,6 +191,7 @@ Reload(p) ==
 
 (***************************************************************************)
 (* store.put(KEY_FILE, ...) on the file backend: file.rs:35 FileStore::put  *)
+(* load_or_create_key no longer calls put.  Only Mutant reaches these.     *)
 (***************************************************************************)
 
 \* file.rs:40 write_private: open the temp file (create, truncate) and
@@ -215,6 +225,7 @@ RenameTmp(p) ==
 
 (***************************************************************************)
 (* store.put(KEY_FILE, ...) on the kube backend: kube.rs KubeSecretStore::put *)
+(* Only Mutant reaches these.                                              *)
 (***************************************************************************)
 
 \* kube.rs KubeSecretStore::put: self.fetch().
@@ -347,20 +358,21 @@ NPatch(p) ==
 \* The process dies at any step (OOM kill, node loss, pod deletion) and its
 \* container starts again from main.  Memory is lost.  A temp file it left
 \* stays on disk and is never read.  A serving process restarting is the
-\* "later restart" of the rules.
+\* "later restart" of the rules.  A process that failed or refused has
+\* exited, so it does not crash.
 Crash(p) ==
     /\ crashes[p] < MaxCrashes
-    /\ pc[p] # "failed"
+    /\ pc[p] \notin {"failed", "refused"}
     /\ crashes' = [crashes EXCEPT ![p] = @ + 1]
     /\ mem' = [mem EXCEPT ![p] = NoKey]
     /\ Goto(p, "start")
     /\ UNCHANGED <<backend, secretExists, rv, stored, tmp, seen, attempts,
                    nextKey, adoptOk>>
 
-\* Every process is serving or has failed.  Not a code step: it keeps the
-\* end state from counting as a deadlock.
+\* Every process is serving, has refused or has failed.  Not a code step:
+\* it keeps the end state from counting as a deadlock.
 AllDone ==
-    /\ \A p \in Procs : pc[p] \in {"serving", "failed"}
+    /\ \A p \in Procs : pc[p] \in {"serving", "refused", "failed"}
     /\ UNCHANGED vars
 
 Next ==
@@ -396,6 +408,8 @@ Spec == Init /\ [][Next]_vars
 NoPartialKey == stored \in {NoKey} \cup KeyIds
 
 \* Startup never fails because the Secret is missing when the key is written.
+\* A refusal to start on an unreadable stored key ("refused") is not a
+\* failure in this sense: it is the intended answer to that store.
 NoStartupFailure == \A p \in Procs : pc[p] # "failed"
 
 \* A serving process signs with the key that is in the store, so its peer
@@ -408,5 +422,12 @@ KeyNeverReplaced == [][(stored \in KeyIds) => stored' = stored]_vars
 \* A process whose write meets a key that is already persisted uses that
 \* key, not its own.
 ExistingKeyWins == adoptOk
+
+\* While the store holds an unreadable key, that stored value never
+\* changes and no process serves.
+UnreadableNeverReplaced ==
+    [][stored = Unreadable =>
+         /\ stored' = Unreadable
+         /\ \A p \in Procs : pc'[p] # "serving"]_vars
 
 =============================================================================
