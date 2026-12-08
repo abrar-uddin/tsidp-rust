@@ -122,7 +122,11 @@ spec:
             - name: TSIDP_TAILSCALE_SOCKET
               value: /var/run/tailscale/tailscaled.sock
             - name: TSIDP_LISTEN
-              value: 127.0.0.1:8443
+              value: 127.0.0.2:8443
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             {{- if .Values.tsidp.clusterListen }}
             - name: TSIDP_CLUSTER_LISTEN
               value: {{ .Values.tsidp.clusterListen | quote }}
@@ -134,7 +138,7 @@ spec:
             {{- end }}
             {{- end }}
             - name: TSIDP_ADMIN_LISTEN
-              value: 0.0.0.0:9464
+              value: $(POD_IP):9464
             - name: TSIDP_STATE_BACKEND
               value: {{ .Values.tsidp.stateBackend | quote }}
             - name: TSIDP_KUBE_SECRET

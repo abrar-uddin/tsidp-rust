@@ -1,12 +1,7 @@
-//! The admin UI: a small server-rendered page set for managing clients.
-//! Access requires the `allow_admin_ui` capability.
-
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-// `esc` is for text nodes only: it does not touch quotes. Anything that lands
-// inside a quoted attribute value must go through `attr`.
 use html_escape::encode_double_quoted_attribute as attr;
 use html_escape::encode_text as esc;
 use std::sync::Arc;
@@ -23,8 +18,6 @@ use crate::clients::{
 pub const STYLE_CSS: &str = include_str!("ui-style.css");
 pub const UI_JS: &str = include_str!("ui-script.js");
 
-/// Content-Security-Policy for every page served by the tailnet listener.
-/// Only same-origin stylesheets and scripts, no inline code, no framing.
 pub const CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 fn page(title: &str, body: &str) -> Html<String> {
@@ -255,6 +248,12 @@ pub async fn new_client(
             return Ok(view(&format!("Invalid redirect URI '{u}': {reason}")));
         }
     }
+    if uris.len() > crate::clients::MAX_REDIRECT_URIS {
+        return Ok(view("Too many redirect URIs"));
+    }
+    if let Err(reason) = crate::clients::validate_client_name(&name) {
+        return Ok(view(&format!("Invalid name: {reason}")));
+    }
     let c = Client::new(&name, uris.clone(), public);
     if let Err(e) = state.clients.insert(c.clone()).await {
         tracing::error!(error = %e, "client create: could not write clients db");
@@ -264,8 +263,6 @@ pub async fn new_client(
     }
     state.metrics.inc_registrations();
     tracing::info!(client_id = %c.id, name = %c.name, public, "client created via UI");
-    // Redirect-after-POST so a refresh does not create a duplicate (issue #52);
-    // the secret is shown exactly once on the next page via a one-shot query.
     let secret = c.secret.clone();
     let html = render_form(FormView {
         client: Some(&c),
@@ -386,16 +383,32 @@ pub async fn edit_client(
                     ));
                 }
             }
+            if uris.len() > crate::clients::MAX_REDIRECT_URIS {
+                return Ok(show(&preview, None, Some("Too many redirect URIs"), None));
+            }
+            if let Err(reason) = crate::clients::validate_client_name(&name) {
+                return Ok(show(
+                    &preview,
+                    None,
+                    Some(&format!("Invalid name: {reason}")),
+                    None,
+                ));
+            }
+            let uris_changed = client.redirect_uris != uris;
             if let Err(e) = state
                 .clients
                 .update(&id, move |c| {
                     c.name = name;
                     c.redirect_uris = uris;
+                    c.legacy_redirect_uri = String::new();
                 })
                 .await
             {
                 tracing::error!(error = %e, "client update: could not write clients db");
                 return Ok(show(&preview, None, Some("Failed to update client"), None));
+            }
+            if uris_changed {
+                state.tokens.revoke_client(&id);
             }
             Ok(show(
                 &preview,

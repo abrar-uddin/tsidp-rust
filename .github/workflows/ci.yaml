@@ -23,9 +23,16 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: rustup component add clippy rustfmt
+      - run: python3 scripts/comments.py check
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+
+  formal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: bash formal/check.sh all
 
   supply-chain:
     runs-on: ubuntu-latest

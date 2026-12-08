@@ -1,5 +1,3 @@
-//! OpenID Connect UserInfo.
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -9,7 +7,7 @@ use std::sync::Arc;
 
 use super::AppState;
 use super::error::{EC_INVALID_REQUEST, EC_INVALID_TOKEN, OAuthError};
-use super::token::merged_groups;
+use super::token::add_profile_claims;
 use crate::capability::apply_extra_claims;
 
 pub async fn userinfo(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -42,25 +40,21 @@ pub async fn userinfo(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     let mut ui = Map::new();
     ui.insert("sub".into(), json!(who.subject()));
     if who.is_tagged() {
-        ui.insert("preferred_username".into(), json!(who.node_name));
-        ui.insert("name".into(), json!(who.node_name));
         ui.insert("tags".into(), json!(who.tags));
-    } else {
-        if !who.display_name.is_empty() {
-            ui.insert("name".into(), json!(who.display_name));
-        }
-        ui.insert("email".into(), json!(state.realish_email(&who.login_name)));
-        if !who.profile_pic_url.is_empty() {
-            ui.insert("picture".into(), json!(who.profile_pic_url));
-        }
-        if let Some(u) = who.username() {
-            ui.insert("username".into(), json!(u));
-            ui.insert("preferred_username".into(), json!(u));
-        }
     }
-    let groups = merged_groups(who);
-    if !groups.is_empty() {
-        ui.insert("groups".into(), json!(groups));
+    add_profile_claims(&state, &mut ui, who, &ar.scopes);
+    if ar.scopes.iter().any(|s| s == "profile") {
+        let name = if who.is_tagged() {
+            Some(who.node_name.clone())
+        } else {
+            who.username()
+        };
+        if let Some(n) = name {
+            ui.insert("username".into(), json!(n));
+            if who.is_tagged() {
+                ui.insert("name".into(), json!(n));
+            }
+        }
     }
     let included: Vec<_> = who
         .cap_rules

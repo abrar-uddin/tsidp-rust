@@ -1,6 +1,3 @@
-//! The token endpoint: authorization_code, refresh_token and RFC 8693 token
-//! exchange grants, plus RFC 7662 introspection.
-
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -17,15 +14,13 @@ use super::error::{EC_INVALID_CLIENT, OAuthError};
 use crate::capability::{allowed_resources, apply_extra_claims, granted_groups, user_matches};
 use crate::clients::Client;
 use crate::identity::Identity;
-use crate::tokens::{ActorClaim, AuthRequest, RefreshError};
+use crate::tokens::{ActorClaim, AuthRequest, RefreshError, Refused};
 use crate::util::{b64url, ct_eq, now_unix, random_hex};
 
-/// Clock skew allowance between `nbf` and `iat`.
 pub const NOT_BEFORE_SKEW: i64 = 5 * 60;
 pub const TOKEN_TYPE_ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
 pub const GRANT_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 
-/// Parsed `application/x-www-form-urlencoded` body with repeated keys kept.
 pub struct Form(Vec<(String, String)>);
 
 impl Form {
@@ -53,7 +48,6 @@ impl Form {
     }
 }
 
-/// Client credentials from HTTP Basic auth or the form body.
 pub struct ClientCredentials {
     pub client_id: String,
     pub client_secret: Option<String>,
@@ -90,9 +84,6 @@ pub fn client_credentials(headers: &HeaderMap, form: &Form) -> Option<ClientCred
     })
 }
 
-/// Authenticate the relying party for a grant that was issued to `client`.
-/// Confidential clients must present the secret; public clients only have
-/// to name themselves (PKCE did the real work). Secrets never reach the logs.
 pub fn authenticate_client(
     client: &Client,
     creds: Option<&ClientCredentials>,
@@ -188,6 +179,11 @@ async fn authorization_code_grant(
                 "invalid resource: not granted to this user",
             ));
         }
+        if !ar.resources.is_empty() && allowed.iter().any(|r| !ar.resources.contains(r)) {
+            return Err(OAuthError::invalid_request(
+                "requested resource not in the authorization request",
+            ));
+        }
         ar.resources = allowed;
     } else if !ar.resources.is_empty() {
         ar.resources = allowed_resources(
@@ -209,8 +205,6 @@ async fn refresh_token_grant(
     let rt = form
         .get("refresh_token")
         .ok_or_else(|| OAuthError::invalid_request("refresh_token is required"))?;
-    // Single use: the token is gone whether or not the rest succeeds, and a
-    // replay revokes everything derived from the same authorization.
     let prev = state.tokens.take_refresh(rt).map_err(|e| match e {
         RefreshError::Invalid => OAuthError::invalid_grant("invalid refresh token"),
         RefreshError::Reused => {
@@ -227,7 +221,6 @@ async fn refresh_token_grant(
     authenticate_client(&client, client_credentials(headers, form).as_ref())?;
 
     let mut ar = (*prev).clone();
-    // The grant is only as good as the user's current standing on the tailnet.
     ar.identity = state.revalidate(&prev.identity).await?;
     if !ar.resources.is_empty() {
         ar.resources = allowed_resources(
@@ -243,7 +236,7 @@ async fn refresh_token_grant(
         if allowed.is_empty() {
             return Err(OAuthError::invalid_request("resource validation failed"));
         }
-        if !ar.resources.is_empty() && allowed.iter().any(|r| !ar.resources.contains(r)) {
+        if allowed.iter().any(|r| !ar.resources.contains(r)) {
             return Err(OAuthError::invalid_request(
                 "requested resource not in original grant",
             ));
@@ -266,7 +259,25 @@ async fn refresh_token_grant(
     issue_tokens(state, caller, ar)
 }
 
-/// Mint an ID token, an access token and a refresh token for `ar`.
+fn refused(r: Refused, revoked: &'static str) -> OAuthError {
+    match r {
+        Refused::Revoked => OAuthError::invalid_grant(revoked),
+        Refused::Full => OAuthError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "too many tokens are live; try again later",
+        ),
+    }
+}
+
+fn may_use_token(caller_id: &str, ar: &AuthRequest) -> bool {
+    caller_id == ar.client_id
+        || (!ar.exchanged_by.is_empty() && caller_id == ar.exchanged_by)
+        || ar.audiences.iter().any(|a| a == caller_id)
+        || ar.resources.iter().any(|r| r == caller_id)
+        || caller_id == format!("node:{}", ar.identity.node_id)
+}
+
 fn issue_tokens(
     state: &AppState,
     caller: &Caller,
@@ -359,14 +370,15 @@ fn issue_tokens(
     let refresh_token = random_hex(32);
 
     let shared = Arc::new(ar);
-    state
-        .tokens
-        .put_access(access_token.clone(), shared.clone());
     let mut rt = (*shared).clone();
     rt.valid_till = now + state.cfg.refresh_token_ttl;
     state
         .tokens
-        .put_refresh(refresh_token.clone(), Arc::new(rt));
+        .issue(
+            (access_token.clone(), shared.clone()),
+            Some((refresh_token.clone(), Arc::new(rt))),
+        )
+        .map_err(|r| refused(r, "the authorization was revoked"))?;
 
     tracing::info!(
         for_user = %who.login_name,
@@ -416,7 +428,6 @@ pub fn add_tailscale_claims(claims: &mut Map<String, Value>, who: &Identity) {
     }
 }
 
-/// Scope-gated profile claims, mirroring the Go implementation.
 pub fn add_profile_claims(
     state: &AppState,
     claims: &mut Map<String, Value>,
@@ -452,8 +463,6 @@ pub fn add_profile_claims(
     }
 }
 
-/// `groups` claim: tailnet user groups reported by tailscaled plus any from
-/// the capability grant.
 pub fn merged_groups(who: &Identity) -> Vec<String> {
     let mut g = who.groups.clone();
     for x in granted_groups(&who.cap_rules, &who.login_name) {
@@ -464,8 +473,6 @@ pub fn merged_groups(who: &Identity) -> Vec<String> {
     g
 }
 
-/// RFC 7636 §4.6. Only `S256` is supported; `plain` offers no protection
-/// against a leaked authorization request and is rejected at `/authorize`.
 pub fn validate_code_verifier(verifier: &str, challenge: &str, method: &str) -> Result<(), String> {
     if verifier.len() < 43 || verifier.len() > 128 {
         return Err("code_verifier must be 43-128 characters".into());
@@ -487,10 +494,6 @@ pub fn validate_code_verifier(verifier: &str, challenge: &str, method: &str) -> 
     }
 }
 
-/// Identify the client making an STS or introspection call: a registered
-/// confidential client via its credentials, or, when no credentials are
-/// presented at all, the calling tailnet node. Presenting credentials that do
-/// not verify is a hard failure: it must never degrade into node identity.
 async fn identify_client(
     state: &AppState,
     caller: &Caller,
@@ -500,7 +503,6 @@ async fn identify_client(
     if let Some(creds) = client_credentials(headers, form) {
         let c = state.clients.get(&creds.client_id)?;
         if c.is_public() {
-            // A public client has nothing to prove with; only the node can.
             return node_identity(state, caller).await;
         }
         return match &creds.client_secret {
@@ -561,7 +563,13 @@ async fn token_exchange(
             "invalid or expired subject token",
         )
     })?;
-    let who = subject.identity.clone();
+    if exchanging_client.is_none() && !may_use_token(&exchanging_client_id, &subject) {
+        state.metrics.denied();
+        return Err(OAuthError::access_denied(
+            "a caller without client credentials can exchange only a token that was issued to it",
+        ));
+    }
+    let who = state.revalidate(&subject.identity).await?;
 
     let allowed: Vec<String> = audiences
         .iter()
@@ -589,6 +597,7 @@ async fn token_exchange(
         let actor_ar = state
             .tokens
             .get_access(actor_token)
+            .filter(|a| may_use_token(&exchanging_client_id, a))
             .ok_or_else(|| OAuthError::invalid_request("invalid or expired actor_token"))?;
         actor = Some(ActorClaim {
             sub: actor_ar.identity.subject(),
@@ -598,7 +607,7 @@ async fn token_exchange(
     }
 
     let now = now_unix();
-    let exp = now + state.cfg.access_token_ttl;
+    let exp = (now + state.cfg.access_token_ttl).min(subject.valid_till);
     let new_ar = AuthRequest {
         family: subject.family.clone(),
         client_id: exchanging_client_id.clone(),
@@ -647,14 +656,17 @@ async fn token_exchange(
         random_hex(32)
     };
     let scopes = new_ar.scopes.join(" ");
-    state.tokens.put_access(new_token.clone(), Arc::new(new_ar));
+    state
+        .tokens
+        .issue((new_token.clone(), Arc::new(new_ar)), None)
+        .map_err(|r| refused(r, "the subject token was revoked"))?;
     state.metrics.inc_exchanges();
 
     let mut resp = json!({
         "access_token": new_token,
         "issued_token_type": TOKEN_TYPE_ACCESS,
         "token_type": "Bearer",
-        "expires_in": state.cfg.access_token_ttl,
+        "expires_in": exp - now,
     });
     if let Some(requested) = form.get("scope") {
         if requested != scopes {
@@ -664,8 +676,6 @@ async fn token_exchange(
     Ok(json_no_store(resp))
 }
 
-/// RFC 7662 token introspection. Unauthenticated callers always see
-/// `active: false` so tokens cannot be enumerated.
 pub async fn introspect(
     State(state): State<Arc<AppState>>,
     caller: Caller,
@@ -682,11 +692,9 @@ pub async fn introspect(
     let Some(ar) = state.tokens.get_access(token) else {
         return Ok(inactive());
     };
-    if identify_client(&state, &caller, &headers, &form)
-        .await
-        .is_none()
-    {
-        return Ok(inactive());
+    match identify_client(&state, &caller, &headers, &form).await {
+        Some(id) if state.clients.get(&id).is_some() || may_use_token(&id, &ar) => {}
+        _ => return Ok(inactive()),
     }
     let issuer = if ar.issuer.is_empty() {
         state.require_issuer()?.url

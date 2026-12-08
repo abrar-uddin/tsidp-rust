@@ -1,8 +1,3 @@
-# Run cargo (or any command) inside the project's dev container.
-#   .\scripts\dev.ps1 cargo test
-#   .\scripts\dev.ps1 cargo build --release
-#   .\scripts\dev.ps1 bash
-# Uses the same image and cache volumes as .devcontainer/devcontainer.json.
 param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Cmd)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot

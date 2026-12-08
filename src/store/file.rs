@@ -1,6 +1,3 @@
-//! File-backed state in a directory, written atomically (temp file + rename)
-//! with mode 0600.
-
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 
@@ -50,6 +47,27 @@ impl StateStore for FileStore {
         Ok(())
     }
 
+    async fn put_new(&self, key: &str, data: &[u8]) -> anyhow::Result<bool> {
+        let final_path = self.path(key);
+        let tmp = self
+            .dir
+            .join(format!(".{key}.tmp-{}", crate::util::random_hex(4)));
+        write_private(&tmp, data)
+            .await
+            .map_err(|e| anyhow::anyhow!("writing {}: {e}", tmp.display()))?;
+        let linked = tokio::fs::hard_link(&tmp, &final_path).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        match linked {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(anyhow::anyhow!(
+                "linking {} to {}: {e}",
+                tmp.display(),
+                final_path.display()
+            )),
+        }
+    }
+
     async fn check_writable(&self) -> anyhow::Result<()> {
         if !self.dir.is_dir() {
             tokio::fs::create_dir_all(&self.dir).await.map_err(|e| {
@@ -93,7 +111,6 @@ async fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 fn current_uid() -> String {
     #[cfg(unix)]
     {
-        // Read from /proc to avoid a libc dependency; fine on Linux.
         if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
             for line in s.lines() {
                 if let Some(rest) = line.strip_prefix("Uid:") {
@@ -142,7 +159,6 @@ mod more_tests {
         assert!(nested.is_dir());
         assert!(s.describe().ends_with("a/b/c"));
 
-        // A regular file where the directory should be.
         let file = dir.path().join("plain");
         std::fs::write(&file, "x").unwrap();
         let bad = FileStore::new(&file);
@@ -152,7 +168,6 @@ mod more_tests {
             "{err}"
         );
         assert!(bad.put("k", b"v").await.is_err());
-        // get on an unreadable path (a directory named like the key) is an error, not None
         let s2 = FileStore::new(dir.path());
         std::fs::create_dir(dir.path().join("dirkey")).unwrap();
         assert!(s2.get("dirkey").await.is_err());

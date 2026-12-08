@@ -1,5 +1,3 @@
-//! Health, readiness, metrics and version on the admin listener.
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -9,18 +7,10 @@ use std::sync::Arc;
 
 use super::AppState;
 
-/// Liveness: the process is up and serving.
 pub async fn healthz() -> &'static str {
     "ok\n"
 }
 
-/// Readiness: issuer known, signing key loaded and tailscaled reported
-/// Running recently. Kubernetes keeps the pod out of Service endpoints
-/// until this passes, and marks it unready again if tailscaled wedges.
-///
-/// The body is deliberately terse: the admin listener is unauthenticated and
-/// usually reachable from the whole cluster network, so backend paths, Secret
-/// names, versions and raw error strings stay in the logs.
 pub async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     let link = state.link.read().clone();
     let issuer = state.issuer();
@@ -28,6 +18,7 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     let body = json!({
         "ready": ready,
         "issuer": issuer.map(|i| i.url),
+        "error": state.listener_is_forgeable().then_some(super::FORGEABLE),
         "tailscaled": {
             "running": link.running,
             "reachable": link.last_error.is_none(),

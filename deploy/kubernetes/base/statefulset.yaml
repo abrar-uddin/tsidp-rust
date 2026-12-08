@@ -41,7 +41,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: tailscale
-          image: tailscale/tailscale:v1.96.5
+          image: tailscale/tailscale:v1.106.4
           env:
             - name: TS_KUBE_SECRET
               value: tsidp-tailscale-state
@@ -110,19 +110,25 @@ spec:
 
         - name: tsidp
           # Public package; releases publish X.Y.Z, X.Y and latest.
-          image: ghcr.io/abrar-uddin/tsidp-rust:0.1.0
+          image: ghcr.io/abrar-uddin/tsidp-rust:0.2.0
           args: []
           env:
             - name: TSIDP_TAILSCALE_SOCKET
               value: /var/run/tailscale/tailscaled.sock
+            # Not 127.0.0.1: a userspace tailscaled forwards tailnet
+            # connections to 127.0.0.1 and to the wildcard address.
             - name: TSIDP_LISTEN
-              value: 127.0.0.1:8443          # only tailscale serve can reach this
+              value: 127.0.0.2:8443          # only tailscale serve can reach this
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: TSIDP_CLUSTER_LISTEN
-              value: 0.0.0.0:8080            # token/userinfo/jwks for in-cluster apps
+              value: $(POD_IP):8080          # token/userinfo/jwks for in-cluster apps
             - name: TSIDP_CLUSTER_PUBLIC_URL  # what discovery on that listener advertises
               value: http://tsidp.tsidp.svc:8080
             - name: TSIDP_ADMIN_LISTEN
-              value: 0.0.0.0:9464
+              value: $(POD_IP):9464
             - name: TSIDP_STATE_BACKEND
               value: kubernetes
             - name: TSIDP_KUBE_SECRET

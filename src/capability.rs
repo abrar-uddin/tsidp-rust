@@ -1,39 +1,23 @@
-//! The `tailscale.com/cap/tsidp` application capability grant.
-//!
-//! Grants are written in the tailnet policy file and delivered to tsidp by
-//! tailscaled in the WhoIs response for the calling node. tsidp is deny by
-//! default: anything not granted here is refused.
-
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 
 pub const CAP_NAME: &str = "tailscale.com/cap/tsidp";
 
-/// One rule inside the grant. Unknown fields are ignored so the schema can
-/// grow without breaking older servers.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CapRule {
-    /// Also include `extraClaims` in the /userinfo response.
     #[serde(rename = "includeInUserInfo")]
     pub include_in_user_info: bool,
-    /// Extra claims merged into the ID token (scalars and arrays only).
     #[serde(rename = "extraClaims")]
     pub extra_claims: Map<String, Value>,
-    /// STS / resource indicators: users this rule applies to (`*` wildcard).
     pub users: Vec<String>,
-    /// STS / resource indicators: audiences the users may obtain tokens for.
     pub resources: Vec<String>,
-    /// Allow access to the admin UI and the /clients API.
     pub allow_admin_ui: bool,
-    /// Allow RFC 7591 dynamic client registration.
     pub allow_dcr: bool,
-    /// Groups to add to the `groups` claim for matching users.
     pub groups: Vec<String>,
 }
 
-/// Capabilities accumulated across all rules granted to a caller.
 #[derive(Debug, Clone, Default)]
 pub struct AccessRules {
     pub allow_admin_ui: bool,
@@ -61,8 +45,6 @@ impl AccessRules {
     }
 }
 
-/// Parse all `tailscale.com/cap/tsidp` values out of a WhoIs cap map.
-/// A malformed rule is skipped with a warning rather than failing the login.
 pub fn parse_cap_rules(cap_map: Option<&HashMap<String, Vec<Value>>>) -> Vec<CapRule> {
     let Some(values) = cap_map.and_then(|m| m.get(CAP_NAME)) else {
         return Vec::new();
@@ -79,13 +61,10 @@ pub fn parse_cap_rules(cap_map: Option<&HashMap<String, Vec<Value>>>) -> Vec<Cap
         .collect()
 }
 
-/// Does `user` (a login name) match a rule's `users` list?
 pub fn user_matches(rule: &CapRule, login_name: &str) -> bool {
     rule.users.iter().any(|u| u == "*" || u == login_name)
 }
 
-/// RFC 8707 / RFC 8693: filter `requested` resources down to those the user
-/// is granted. Empty result means nothing was allowed.
 pub fn allowed_resources(rules: &[CapRule], login_name: &str, requested: &[String]) -> Vec<String> {
     requested
         .iter()
@@ -103,11 +82,9 @@ pub fn allowed_resources(rules: &[CapRule], login_name: &str, requested: &[Strin
         .collect()
 }
 
-/// Union of the `groups` lists from every rule that applies to the user.
 pub fn granted_groups(rules: &[CapRule], login_name: &str) -> Vec<String> {
     let mut set = BTreeSet::new();
     for r in rules {
-        // A rule with no `users` list applies to the node it was granted to.
         if r.users.is_empty() || user_matches(r, login_name) {
             for g in &r.groups {
                 set.insert(g.clone());
@@ -117,11 +94,6 @@ pub fn granted_groups(rules: &[CapRule], login_name: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// Merge `extraClaims` from all rules into one map.
-///
-/// Values for the same claim are deduplicated. If any rule provides the
-/// claim as an array the result is an array; otherwise the first scalar
-/// wins. Objects are not supported and are skipped with a warning.
 pub fn flatten_extra_claims(rules: &[CapRule]) -> Map<String, Value> {
     #[derive(Default)]
     struct Acc {
@@ -189,7 +161,6 @@ pub fn flatten_extra_claims(rules: &[CapRule]) -> Map<String, Value> {
     out
 }
 
-/// Claims tsidp sets itself; a grant may not override them.
 pub const PROTECTED_CLAIMS: &[&str] = &[
     "sub",
     "aud",
@@ -216,9 +187,6 @@ pub const PROTECTED_CLAIMS: &[&str] = &[
     "name",
 ];
 
-/// Merge extra claims into `claims`, skipping (with a warning) any that would
-/// overwrite a protected claim. Unlike the Go implementation this never fails
-/// the token request because of a policy typo.
 pub fn apply_extra_claims(claims: &mut Map<String, Value>, rules: &[CapRule]) {
     for (k, v) in flatten_extra_claims(rules) {
         if PROTECTED_CLAIMS.contains(&k.as_str()) {

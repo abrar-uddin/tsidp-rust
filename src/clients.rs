@@ -1,6 +1,3 @@
-//! Registered OAuth/OIDC clients ("funnel clients" in the Go code) and the
-//! registry that keeps them in memory and persisted.
-
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,8 +12,6 @@ pub const AUTH_METHOD_NONE: &str = "none";
 pub const AUTH_METHOD_BASIC: &str = "client_secret_basic";
 pub const AUTH_METHOD_POST: &str = "client_secret_post";
 
-/// Serialised exactly like the Go `FunnelClient` so state files are portable
-/// in both directions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Client {
     #[serde(rename = "client_id")]
@@ -53,10 +48,8 @@ pub struct Client {
     pub application_type: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamically_registered: bool,
-    /// RFC 3339; Go writes `0001-01-01T00:00:00Z` for unknown.
     #[serde(default = "zero_time")]
     pub created_at: String,
-    /// Legacy single redirect URI kept for files read by older Go versions.
     #[serde(rename = "redirect_uri", default)]
     pub legacy_redirect_uri: String,
 }
@@ -96,7 +89,6 @@ impl Client {
         }
     }
 
-    /// A public client authenticates with PKCE only (RFC 7636, OAuth 2.1).
     pub fn is_public(&self) -> bool {
         self.token_endpoint_auth_method == AUTH_METHOD_NONE || self.secret.is_empty()
     }
@@ -105,15 +97,12 @@ impl Client {
         !self.secret.is_empty()
     }
 
-    /// Copy without the secret, for API responses.
     pub fn redacted(&self) -> Client {
         let mut c = self.clone();
         c.secret.clear();
         c
     }
 
-    /// Normalise legacy single `redirect_uri` into `redirect_uris` and keep
-    /// the legacy field in sync for older readers.
     fn normalise(&mut self) -> bool {
         let mut changed = false;
         if self.redirect_uris.is_empty() && !self.legacy_redirect_uri.is_empty() {
@@ -137,7 +126,6 @@ pub fn generate_client_secret() -> String {
     random_hex(32)
 }
 
-/// Split the admin UI's one-per-line redirect URI textarea.
 pub fn split_redirect_uris(text: &str) -> Vec<String> {
     text.lines()
         .map(|l| l.trim().to_string())
@@ -159,12 +147,35 @@ const DANGEROUS_SCHEMES: &[&str] = &[
     "chrome-extension",
 ];
 
-/// Validate a redirect URI: must have a scheme, http(s) must have a host, and
-/// a few schemes are refused outright. Custom schemes for native apps are
-/// allowed. Plain `http://` is only accepted for loopback hosts (RFC 8252
-/// §7.3) unless `allow_http` is set. Returns a human readable reason when
-/// invalid.
+pub const MAX_NAME_LEN: usize = 200;
+pub const MAX_URI_LEN: usize = 2048;
+pub const MAX_REDIRECT_URIS: usize = 20;
+pub const MAX_DCR_CLIENTS: usize = 1000;
+
+pub fn validate_client_name(name: &str) -> Result<(), String> {
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err(format!("the name is longer than {MAX_NAME_LEN} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("the name contains a control character".into());
+    }
+    Ok(())
+}
+
+pub fn validate_redirect_uris(uris: &[String], allow_http: bool) -> Result<(), String> {
+    if uris.len() > MAX_REDIRECT_URIS {
+        return Err(format!("more than {MAX_REDIRECT_URIS} redirect URIs"));
+    }
+    for u in uris {
+        validate_redirect_uri(u, allow_http).map_err(|reason| format!("{u}: {reason}"))?;
+    }
+    Ok(())
+}
+
 pub fn validate_redirect_uri(uri: &str, allow_http: bool) -> Result<(), String> {
+    if uri.len() > MAX_URI_LEN {
+        return Err(format!("longer than {MAX_URI_LEN} bytes"));
+    }
     let parsed =
         url::Url::parse(uri).map_err(|_| "must be a valid URI with a scheme".to_string())?;
     let scheme = parsed.scheme();
@@ -195,9 +206,9 @@ fn is_loopback_host(u: &url::Url) -> bool {
     }
 }
 
-/// In-memory registry persisted through a [`StateStore`].
 pub struct ClientRegistry {
     clients: RwLock<HashMap<String, Client>>,
+    writes: tokio::sync::Mutex<()>,
     store: Arc<dyn StateStore>,
 }
 
@@ -205,39 +216,63 @@ impl ClientRegistry {
     pub fn new(store: Arc<dyn StateStore>) -> Self {
         ClientRegistry {
             clients: RwLock::new(HashMap::new()),
+            writes: tokio::sync::Mutex::new(()),
             store,
         }
     }
 
-    /// Load from the store, migrating legacy entries if needed.
     pub async fn load(&self) -> anyhow::Result<usize> {
         let Some(bytes) = self.store.get(CLIENTS_KEY).await? else {
             return Ok(0);
         };
-        let mut map: HashMap<String, Client> = serde_json::from_slice(&bytes)
+        let map: HashMap<String, Client> = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow::anyhow!("{} is not a valid clients file: {e}", CLIENTS_KEY))?;
-        let mut migrated = false;
-        for c in map.values_mut() {
-            migrated |= c.normalise();
-        }
         let n = map.len();
+        let migrate = map.values().any(|c| c.clone().normalise());
         *self.clients.write() = map;
-        if migrated {
+        if migrate {
             tracing::info!("migrated clients with a single redirect_uri to redirect_uris");
-            self.persist().await?;
+            self.commit(|_| true).await?;
         }
         Ok(n)
     }
 
-    async fn persist(&self) -> anyhow::Result<()> {
-        let bytes = {
-            let mut snapshot = self.clients.read().clone();
-            for c in snapshot.values_mut() {
-                c.normalise();
-            }
-            serde_json::to_vec_pretty(&snapshot)?
+    async fn commit(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, Client>) -> bool,
+    ) -> anyhow::Result<bool> {
+        let _turn = self.writes.lock().await;
+        let mut next = self.clients.read().clone();
+        if !change(&mut next) {
+            return Ok(false);
+        }
+        for c in next.values_mut() {
+            c.normalise();
+        }
+        if let Err(e) = self
+            .store
+            .put(CLIENTS_KEY, &serde_json::to_vec_pretty(&next)?)
+            .await
+        {
+            self.resync().await;
+            return Err(e);
+        }
+        *self.clients.write() = next;
+        Ok(true)
+    }
+
+    async fn resync(&self) {
+        let stored = match self.store.get(CLIENTS_KEY).await {
+            Ok(Some(bytes)) => serde_json::from_slice::<HashMap<String, Client>>(&bytes).ok(),
+            Ok(None) => Some(HashMap::new()),
+            Err(_) => None,
         };
-        self.store.put(CLIENTS_KEY, &bytes).await
+        match stored {
+            Some(map) => *self.clients.write() = map,
+            None => tracing::warn!(
+                "a client write failed and the store is not readable; memory can be behind the store until the next write"
+            ),
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<Client> {
@@ -259,29 +294,32 @@ impl ClientRegistry {
     }
 
     pub async fn insert(&self, client: Client) -> anyhow::Result<()> {
-        self.clients.write().insert(client.id.clone(), client);
-        self.persist().await
+        self.commit(|map| {
+            map.insert(client.id.clone(), client);
+            true
+        })
+        .await
+        .map(|_| ())
     }
 
-    /// Apply `f` to an existing client and persist. Returns false if absent.
+    pub async fn insert_dynamic(&self, client: Client) -> anyhow::Result<bool> {
+        self.commit(|map| {
+            let registered = map.values().filter(|c| c.dynamically_registered).count();
+            if registered >= MAX_DCR_CLIENTS {
+                return false;
+            }
+            map.insert(client.id.clone(), client);
+            true
+        })
+        .await
+    }
+
     pub async fn update(&self, id: &str, f: impl FnOnce(&mut Client)) -> anyhow::Result<bool> {
-        {
-            let mut map = self.clients.write();
-            let Some(c) = map.get_mut(id) else {
-                return Ok(false);
-            };
-            f(c);
-        }
-        self.persist().await?;
-        Ok(true)
+        self.commit(|map| map.get_mut(id).map(f).is_some()).await
     }
 
     pub async fn delete(&self, id: &str) -> anyhow::Result<bool> {
-        let removed = self.clients.write().remove(id).is_some();
-        if removed {
-            self.persist().await?;
-        }
-        Ok(removed)
+        self.commit(|map| map.remove(id).is_some()).await
     }
 }
 
@@ -292,7 +330,6 @@ mod tests {
 
     #[test]
     fn go_compatible_serialisation() {
-        // Shape written by the Go implementation (v0.0.x), including the legacy field.
         let j = r#"{"abc":{"client_id":"abc","client_secret":"s3","client_name":"Grafana","redirect_uris":["https://g/cb"],"created_at":"2025-11-02T13:09:42.123Z","redirect_uri":"https://g/cb"}}"#;
         let map: HashMap<String, Client> = serde_json::from_str(j).unwrap();
         let c = &map["abc"];
@@ -318,7 +355,6 @@ mod tests {
         assert!(validate_redirect_uri("javascript:alert(1)", false).is_err());
         assert!(validate_redirect_uri("not a uri", false).is_err());
         assert!(validate_redirect_uri("https://x/cb#frag", false).is_err());
-        // plain http only for loopback unless explicitly allowed
         assert!(validate_redirect_uri("http://localhost:6274/cb", false).is_ok());
         assert!(validate_redirect_uri("http://127.0.0.1/cb", false).is_ok());
         assert!(validate_redirect_uri("http://[::1]:8080/cb", false).is_ok());
@@ -381,5 +417,153 @@ mod more_tests {
         assert_eq!(public.token_endpoint_auth_method, AUTH_METHOD_NONE);
         assert!(validate_redirect_uri("http://", false).is_err());
         assert!(validate_redirect_uri("https://host.example/cb?x=1", false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod write_order_tests {
+    use super::*;
+    use crate::store::MemoryStore;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct SlowFirstPut {
+        inner: MemoryStore,
+        first_started: tokio::sync::Notify,
+        release_first: tokio::sync::Notify,
+        seen_first: AtomicBool,
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StateStore for SlowFirstPut {
+        async fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, data: &[u8]) -> anyhow::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                anyhow::bail!("backend is read-only");
+            }
+            if !self.seen_first.swap(true, Ordering::SeqCst) {
+                self.first_started.notify_one();
+                self.release_first.notified().await;
+            }
+            self.inner.put(key, data).await
+        }
+        async fn put_new(&self, key: &str, data: &[u8]) -> anyhow::Result<bool> {
+            self.inner.put_new(key, data).await
+        }
+        async fn check_writable(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "slow".into()
+        }
+    }
+
+    async fn persisted_ids(store: &SlowFirstPut) -> Vec<String> {
+        let bytes = store
+            .get(CLIENTS_KEY)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| b"{}".to_vec());
+        let map: HashMap<String, Client> = serde_json::from_slice(&bytes).unwrap();
+        let mut ids: Vec<String> = map.into_keys().collect();
+        ids.sort();
+        ids
+    }
+
+    fn memory_ids(reg: &ClientRegistry) -> Vec<String> {
+        let mut ids: Vec<String> = reg.list().into_iter().map(|c| c.id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn client(id: &str) -> Client {
+        let mut c = Client::new(id, vec!["https://app/cb".into()], false);
+        c.id = id.into();
+        c
+    }
+
+    #[tokio::test]
+    async fn dynamic_registration_stops_at_the_limit() {
+        let reg = ClientRegistry::new(Arc::new(crate::store::MemoryStore::default()));
+        for i in 0..MAX_DCR_CLIENTS {
+            let mut c = Client::new(&format!("c{i}"), vec!["https://a/cb".into()], true);
+            c.dynamically_registered = true;
+            reg.clients.write().insert(c.id.clone(), c);
+        }
+        let mut extra = Client::new("extra", vec!["https://a/cb".into()], true);
+        extra.dynamically_registered = true;
+        assert!(!reg.insert_dynamic(extra).await.unwrap());
+        let manual = Client::new("manual", vec!["https://a/cb".into()], true);
+        reg.insert(manual).await.unwrap();
+        assert_eq!(reg.list().len(), MAX_DCR_CLIENTS + 1);
+    }
+
+    #[tokio::test]
+    async fn two_writes_at_the_same_time_are_both_persisted() {
+        let store = Arc::new(SlowFirstPut::default());
+        let reg = Arc::new(ClientRegistry::new(store.clone()));
+        let first = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.insert(client("x")).await }
+        });
+        store.first_started.notified().await;
+        let second = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.insert(client("y")).await }
+        });
+        tokio::task::yield_now().await;
+        store.release_first.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(memory_ids(&reg), ["x", "y"]);
+        assert_eq!(persisted_ids(&store).await, ["x", "y"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_not_undone_by_a_slower_earlier_write() {
+        let store = Arc::new(SlowFirstPut::default());
+        store.seen_first.store(true, Ordering::SeqCst);
+        let reg = Arc::new(ClientRegistry::new(store.clone()));
+        reg.insert(client("a")).await.unwrap();
+        reg.insert(client("b")).await.unwrap();
+        store.seen_first.store(false, Ordering::SeqCst);
+        let rotate = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.update("b", |c| c.secret = "new".into()).await }
+        });
+        store.first_started.notified().await;
+        let delete = tokio::spawn({
+            let reg = reg.clone();
+            async move { reg.delete("a").await }
+        });
+        tokio::task::yield_now().await;
+        store.release_first.notify_one();
+        assert!(rotate.await.unwrap().unwrap());
+        assert!(delete.await.unwrap().unwrap());
+        assert_eq!(memory_ids(&reg), ["b"]);
+        assert_eq!(persisted_ids(&store).await, ["b"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_changes_neither_memory_nor_the_store() {
+        let store = Arc::new(SlowFirstPut::default());
+        store.seen_first.store(true, Ordering::SeqCst);
+        let reg = ClientRegistry::new(store.clone());
+        reg.insert(client("a")).await.unwrap();
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(reg.insert(client("x")).await.is_err());
+        assert!(reg.delete("a").await.is_err());
+        assert!(
+            reg.update("a", |c| c.name = "renamed".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(memory_ids(&reg), ["a"]);
+        assert_eq!(reg.get("a").unwrap().name, "a");
+        assert_eq!(persisted_ids(&store).await, ["a"]);
     }
 }

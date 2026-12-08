@@ -1,5 +1,3 @@
-//! Discovery documents and JWKS.
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -14,7 +12,6 @@ use super::{AppState, Listener};
 pub const RESPONSE_TYPES: &[&str] = &["code"];
 pub const SUBJECT_TYPES: &[&str] = &["public"];
 pub const SIGNING_ALGS: &[&str] = &["RS256"];
-/// `plain` is deliberately not offered (RFC 7636 §7.2, OAuth 2.1).
 pub const CODE_CHALLENGE_METHODS: &[&str] = &["S256"];
 pub const TOKEN_AUTH_METHODS: &[&str] = &["client_secret_post", "client_secret_basic", "none"];
 pub const CLAIMS_SUPPORTED: &[&str] = &[
@@ -52,8 +49,6 @@ impl AppState {
         g
     }
 
-    /// Registration is advertised only where it can be used: on the tailnet
-    /// listener and not over Funnel.
     fn registration_endpoint(&self, caller: &Caller, issuer: &str) -> Option<String> {
         if caller.listener == Listener::Tailnet && !caller.is_funnel {
             Some(format!("{issuer}/register"))
@@ -72,8 +67,6 @@ fn pretty(v: Value) -> Response {
         .into_response()
 }
 
-/// URLs for one discovery document. `authorize` is always the tailnet issuer
-/// (browsers must reach it there); the rest depends on the listener.
 struct Urls {
     issuer: String,
     authorize: String,

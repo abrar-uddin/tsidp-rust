@@ -1,7 +1,3 @@
-//! Who is calling? Identity is resolved from the caller's tailnet address via
-//! LocalAPI `whois`, which returns the node, its user and the capability
-//! grants that apply to it.
-
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -9,12 +5,10 @@ use crate::capability::{AccessRules, CapRule, parse_cap_rules};
 use crate::tailscale::types::WhoIsResponse;
 use crate::tailscale::{LocalApi, LocalApiError, Status};
 
-/// A normalised view of a WhoIs answer.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub node_id: i64,
     pub stable_node_id: String,
-    /// MagicDNS name of the node without trailing dot, e.g. `laptop.tn.ts.net`.
     pub node_name: String,
     pub node_key: String,
     pub addresses: Vec<String>,
@@ -51,13 +45,10 @@ impl Identity {
         }
     }
 
-    /// A tagged node has no user identity.
     pub fn is_tagged(&self) -> bool {
         !self.tags.is_empty()
     }
 
-    /// The OIDC `sub`: `userid:<n>` for users (matches the Go tsidp) or
-    /// `node:<stable id>` for tagged nodes.
     pub fn subject(&self) -> String {
         if self.is_tagged() {
             format!("node:{}", self.stable_node_id)
@@ -66,7 +57,6 @@ impl Identity {
         }
     }
 
-    /// `tn.ts.net` from `laptop.tn.ts.net`.
     pub fn tailnet(&self) -> String {
         self.node_name
             .split_once('.')
@@ -74,7 +64,6 @@ impl Identity {
             .unwrap_or_default()
     }
 
-    /// The local part of the login name (`alice` from `alice@example.com`).
     pub fn username(&self) -> Option<String> {
         self.login_name.split_once('@').map(|(u, _)| u.to_string())
     }
@@ -83,8 +72,6 @@ impl Identity {
         AccessRules::from_rules(self.cap_rules.clone())
     }
 
-    /// A synthetic identity for `--dev-identity` and tests: a user node with
-    /// every tsidp capability granted.
     pub fn dev(login_name: &str) -> Identity {
         let rule: CapRule = serde_json::from_value(serde_json::json!({
             "allow_admin_ui": true, "allow_dcr": true, "users": ["*"], "resources": ["*"],
@@ -111,20 +98,16 @@ impl Identity {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
-    /// The address is not a tailnet peer (funnel, cluster, loopback...).
     #[error("no tailnet identity for address {0}")]
     NotFound(String),
     #[error("identity backend error: {0}")]
     Backend(String),
 }
 
-/// Resolves identities and reports node status. Implemented over LocalAPI in
-/// production and by a static resolver for development and tests.
 #[async_trait]
 pub trait IdentityResolver: Send + Sync {
     async fn whois(&self, addr: &str) -> Result<Identity, ResolveError>;
     async fn status(&self) -> Result<Status, ResolveError>;
-    /// Human readable description for logs.
     fn describe(&self) -> String;
 }
 
@@ -159,7 +142,6 @@ impl IdentityResolver for LocalApiResolver {
     }
 }
 
-/// Every address resolves to the same identity. Development and tests only.
 pub struct StaticResolver {
     pub identity: Identity,
     pub dns_name: String,

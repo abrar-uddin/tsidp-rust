@@ -1,5 +1,3 @@
-//! Client for the tailscaled LocalAPI and the JSON shapes it returns.
-
 pub mod localapi;
 pub mod types;
 

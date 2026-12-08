@@ -1,24 +1,17 @@
-//! Serde views of the LocalAPI JSON types we consume. Field names mirror the
-//! Go structs (`tailcfg.Node`, `tailcfg.UserProfile`, `ipnstate.Status`).
-//! Only the fields tsidp needs are declared; everything else is ignored.
-
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// `apitype.WhoIsResponse`
 #[derive(Debug, Clone, Deserialize)]
 pub struct WhoIsResponse {
     #[serde(rename = "Node")]
     pub node: Node,
     #[serde(rename = "UserProfile")]
     pub user_profile: Option<UserProfile>,
-    /// `tailcfg.PeerCapMap`: capability name -> list of raw JSON grant values.
     #[serde(rename = "CapMap", default)]
     pub cap_map: Option<HashMap<String, Vec<Value>>>,
 }
 
-/// `tailcfg.Node` (subset)
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct Node {
@@ -42,7 +35,6 @@ pub struct Node {
     pub computed_name: String,
 }
 
-/// `tailcfg.UserProfile`
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct UserProfile {
@@ -58,7 +50,6 @@ pub struct UserProfile {
     pub groups: Option<Vec<String>>,
 }
 
-/// `ipnstate.Status` (subset)
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct Status {
@@ -66,6 +57,8 @@ pub struct Status {
     pub version: String,
     #[serde(rename = "BackendState")]
     pub backend_state: String,
+    #[serde(rename = "TUN")]
+    pub tun: Option<bool>,
     #[serde(rename = "AuthURL")]
     pub auth_url: String,
     #[serde(rename = "TailscaleIPs")]
@@ -82,7 +75,6 @@ pub struct Status {
     pub health: Option<Vec<String>>,
 }
 
-/// `ipnstate.PeerStatus` for the local node (subset)
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct SelfStatus {
@@ -102,7 +94,6 @@ pub struct SelfStatus {
     pub online: bool,
 }
 
-/// `ipnstate.TailnetStatus`
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct TailnetStatus {
@@ -119,7 +110,6 @@ impl Status {
         self.backend_state == "Running"
     }
 
-    /// The node's MagicDNS FQDN without the trailing dot, if known.
     pub fn dns_name(&self) -> Option<String> {
         let s = self.self_node.as_ref()?;
         if s.dns_name.is_empty() {

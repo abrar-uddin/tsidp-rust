@@ -1,5 +1,3 @@
-//! Shared test helpers: request builders, a mock tailscaled LocalAPI served
-//! over a unix socket, and a mock Kubernetes API over HTTP.
 #![allow(dead_code)]
 
 use axum::body::{Body, to_bytes};
@@ -57,7 +55,6 @@ pub fn basic(id: &str, secret: &str) -> String {
     )
 }
 
-/// A realistic WhoIs answer for `login` on an untagged node.
 pub fn whois_json(login: &str, caps: Value) -> Value {
     json!({
         "Node": {
@@ -73,19 +70,16 @@ pub fn whois_json(login: &str, caps: Value) -> Value {
 pub struct MockState {
     pub status: Value,
     pub whois: HashMap<String, Value>,
-    /// Force every whois to this HTTP status.
     pub whois_error: Option<u16>,
     pub serve: Value,
     pub etag: u64,
-    /// Status to answer serve-config writes with (200 = accept).
     pub serve_write_status: u16,
-    /// (method, path, if-match header) of every request seen.
+    pub omit_etag: bool,
     pub requests: Vec<(String, String, Option<String>)>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
 
-/// A fake tailscaled LocalAPI listening on a unix socket in a temp dir.
 pub struct MockLocalApi {
     pub socket: PathBuf,
     pub state: Shared,
@@ -169,6 +163,9 @@ async fn mock_whois(
 async fn mock_get_serve(State(s): State<Shared>, headers: HeaderMap) -> Response {
     record(&s, "GET", "/localapi/v0/serve-config", &headers);
     let st = s.lock();
+    if st.omit_etag {
+        return st.serve.to_string().into_response();
+    }
     ([("etag", format!("\"{}\"", st.etag))], st.serve.to_string()).into_response()
 }
 
@@ -191,8 +188,6 @@ async fn mock_set_serve(State(s): State<Shared>, headers: HeaderMap, body: Strin
     StatusCode::OK.into_response()
 }
 
-/// A fake Kubernetes API server (secrets only) over plain HTTP, plus a fake
-/// service account directory.
 pub struct MockKubeApi {
     pub url: String,
     pub sa_dir: PathBuf,
@@ -292,6 +287,8 @@ async fn kube_create(
     if m.contains_key(&key) {
         return (StatusCode::CONFLICT, "exists").into_response();
     }
+    let mut body = body;
+    body["metadata"]["resourceVersion"] = json!("1");
     m.insert(key, body.clone());
     (StatusCode::CREATED, Json(body)).into_response()
 }
@@ -315,6 +312,17 @@ async fn kube_patch(
     let Some(secret) = m.get_mut(&format!("{ns}/{name}")) else {
         return (StatusCode::NOT_FOUND, "missing").into_response();
     };
+    let current = secret["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap_or("0")
+        .to_string();
+    if let Some(want) = patch["metadata"]["resourceVersion"].as_str() {
+        if want != current {
+            return (StatusCode::CONFLICT, "resourceVersion mismatch").into_response();
+        }
+    }
+    secret["metadata"]["resourceVersion"] =
+        json!((current.parse::<u64>().unwrap_or(0) + 1).to_string());
     if secret.get("data").map(|d| d.is_null()).unwrap_or(true) {
         secret["data"] = json!({});
     }

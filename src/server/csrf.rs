@@ -1,10 +1,3 @@
-//! Cross-site request forgery protection for the browser-facing admin UI and
-//! the `/clients` API, based on Fetch Metadata (`Sec-Fetch-Site`) with an
-//! `Origin` fallback for older browsers. OAuth endpoints are deliberately
-//! not covered: they are cross-origin by design and protected by client
-//! authentication and PKCE instead (the Go implementation wrapped everything,
-//! which broke cross-origin dynamic registration, issue #106).
-
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Method, Request};

@@ -1,5 +1,3 @@
-//! OAuth 2.0 error responses (RFC 6749 §5.2) as JSON.
-
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -20,7 +18,6 @@ pub struct OAuthError {
     pub status: StatusCode,
     pub code: &'static str,
     pub description: String,
-    /// Extra detail for the log line only, never sent to the client.
     pub detail: Option<String>,
 }
 
@@ -88,7 +85,6 @@ impl OAuthError {
         )
     }
 
-    /// RFC 6750 bearer error with a `WWW-Authenticate` header.
     pub fn bearer(
         status: StatusCode,
         code: &'static str,

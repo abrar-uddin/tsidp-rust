@@ -1,7 +1,3 @@
-//! The authorization endpoint. There is no login page: the caller's tailnet
-//! identity *is* the authentication, so a valid request is answered with an
-//! immediate redirect carrying a short-lived code.
-
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -12,11 +8,9 @@ use std::sync::Arc;
 use super::AppState;
 use super::caller::Caller;
 use super::error::{EC_ACCESS_DENIED, EC_INVALID_REQUEST, EC_INVALID_SCOPE, OAuthError};
-use crate::tokens::AuthRequest;
+use crate::tokens::{AuthRequest, Refused};
 use crate::util::{now_unix, random_hex};
 
-/// Parameters from the query string (GET) or a form body (POST, RFC 6749
-/// §3.1 allows both; the Go implementation only read the query, issue #195).
 pub fn request_params(
     method: &Method,
     query: Option<&str>,
@@ -45,8 +39,6 @@ pub fn request_params(
     params
 }
 
-/// `302 Found` to `location`. (axum's `Redirect::to` is a 303 and
-/// `Redirect::temporary` a 307, which would replay a POSTed body.)
 pub fn found(location: &str) -> Response {
     (
         StatusCode::FOUND,
@@ -58,7 +50,6 @@ pub fn found(location: &str) -> Response {
         .into_response()
 }
 
-/// Redirect back to the client with an error (RFC 6749 §4.1.2.1).
 fn redirect_error(
     redirect_uri: &str,
     code: &str,
@@ -105,12 +96,11 @@ pub async fn authorize(
     let get = |k: &str| p.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
     let req_state = get("state");
 
-    // Anything wrong with client_id / redirect_uri is reported directly: we
-    // must not redirect to an unvalidated URI.
     let redirect_uri = get("redirect_uri")
         .ok_or_else(|| OAuthError::invalid_request("must specify redirect_uri"))?;
     let client_id =
         get("client_id").ok_or_else(|| OAuthError::invalid_request("must specify client_id"))?;
+    let seen_revocations = state.tokens.revocations();
     let client = state.clients.get(client_id).ok_or_else(|| {
         OAuthError::new(
             StatusCode::BAD_REQUEST,
@@ -122,7 +112,6 @@ pub async fn authorize(
         return Err(OAuthError::invalid_request("redirect_uri mismatch"));
     }
 
-    // From here on errors go back to the client via redirect.
     if let Some(rt) = get("response_type") {
         if rt != "code" {
             return Ok(redirect_error(
@@ -170,8 +159,6 @@ pub async fn authorize(
     let mut code_challenge = None;
     let mut code_challenge_method = None;
     if let Some(cc) = get("code_challenge") {
-        // RFC 7636 defaults to `plain`; we only accept S256 (OAuth 2.1), so a
-        // missing method is an error rather than a silent downgrade.
         let m = get("code_challenge_method").unwrap_or("plain");
         if m != "S256" {
             return Ok(redirect_error(
@@ -193,8 +180,6 @@ pub async fn authorize(
         ));
     }
 
-    // RFC 8707 resource indicators requested at authorization time are
-    // validated at token issuance, as in the Go implementation.
     let resources: Vec<String> = p
         .get("resource")
         .map(|r| vec![r.clone()])
@@ -224,7 +209,19 @@ pub async fn authorize(
         audiences: Vec::new(),
         actor: None,
     };
-    state.tokens.put_code(code.clone(), ar);
+    if let Err(refused) = state.tokens.put_code(code.clone(), ar, seen_revocations) {
+        let (error, description) = match refused {
+            Refused::Revoked => (
+                EC_ACCESS_DENIED,
+                "a client was revoked during this request; start the login again",
+            ),
+            Refused::Full => (
+                "temporarily_unavailable",
+                "too many logins are in progress; try again in a few minutes",
+            ),
+        };
+        return Ok(redirect_error(redirect_uri, error, description, req_state));
+    }
     state.metrics.inc_codes();
 
     let mut u = url::Url::parse(redirect_uri)
@@ -241,7 +238,6 @@ pub async fn authorize(
 }
 
 impl AppState {
-    /// Validate a space separated scope string. Empty defaults to `openid`.
     pub fn validate_scopes(&self, scope: &str) -> Result<Vec<String>, String> {
         let requested: Vec<&str> = scope.split_whitespace().collect();
         if requested.is_empty() {

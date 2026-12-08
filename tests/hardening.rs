@@ -1,7 +1,3 @@
-//! Regression tests for the 2026-10 security review: attribute escaping in the
-//! admin UI, the CSP, refresh-token re-validation and reuse detection, the
-//! client-credential fallback in STS/introspection, and redirect URI policy.
-
 mod support;
 
 use axum::body::Body;
@@ -22,7 +18,6 @@ async fn add_client(st: &AppState, name: &str, public: bool) -> Client {
     c
 }
 
-/// Authorization code -> token response for `client`.
 async fn login(app: &axum::Router, client: &Client) -> serde_json::Value {
     let uri = format!(
         "/authorize?client_id={}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&scope=openid%20email",
@@ -86,7 +81,6 @@ async fn client_name_cannot_break_out_of_attributes() {
     let app = tailnet_router(st.clone());
     let payload = r#"x" autofocus onfocus="alert(document.domain)"#;
 
-    // Plant it through dynamic client registration (needs only allow_dcr).
     let resp = app
         .clone()
         .oneshot(
@@ -132,7 +126,6 @@ async fn client_name_cannot_break_out_of_attributes() {
     assert!(!html.contains("<script>"), "no inline script: {html}");
     assert!(!html.contains("onclick="), "no inline handlers: {html}");
 
-    // The JS moved to its own resource.
     let resp = app
         .oneshot(tailnet_req("GET", "/ui.js").body(Body::empty()).unwrap())
         .await
@@ -160,7 +153,6 @@ async fn refresh_token_replay_revokes_the_whole_family() {
     let rt2 = second["refresh_token"].as_str().unwrap().to_string();
     assert!(st.tokens.get_access(&at2).is_some());
 
-    // Replaying the already-used token is treated as theft...
     let (status, body) = refresh(&app, &c, &rt1).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid_grant");
@@ -170,7 +162,6 @@ async fn refresh_token_replay_revokes_the_whole_family() {
             .unwrap()
             .contains("already used")
     );
-    // ...and takes the legitimate successor tokens down with it.
     assert!(
         st.tokens.get_access(&at2).is_none(),
         "access token survived"
@@ -182,7 +173,6 @@ async fn refresh_token_replay_revokes_the_whole_family() {
 
 #[tokio::test]
 async fn refresh_revalidates_identity_and_recomputes_grants() {
-    // A snapshot without a node address cannot be re-validated: fail closed.
     let mut id = Identity::dev("alice@example.com");
     id.addresses.clear();
     let st = test_state(Config::for_tests(), Some(id)).await;
@@ -198,8 +188,6 @@ async fn refresh_revalidates_identity_and_recomputes_grants() {
             .contains("re-validate")
     );
 
-    // The dev resolver answers every address with the same identity, so a
-    // normal snapshot refreshes fine and carries the resolver's current grant.
     let st = test_state(Config::for_tests(), None).await;
     let app = tailnet_router(st.clone());
     let c = add_client(&st, "rp", false).await;
@@ -234,24 +222,20 @@ async fn wrong_client_secret_never_degrades_to_node_identity() {
         )))
         .unwrap()
     };
-    // bad secret: refused
     let resp = app
         .clone()
         .oneshot(exchange(Some(basic(&c.id, "WRONG"))))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    // unknown client id: refused
     let resp = app
         .clone()
         .oneshot(exchange(Some(basic("nobody", "x"))))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    // no credentials at all: the tailnet node is the client
     let resp = app.clone().oneshot(exchange(None)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    // right secret: the registered client is the client
     let resp = app
         .clone()
         .oneshot(exchange(Some(basic(&c.id, &c.secret))))
@@ -259,7 +243,6 @@ async fn wrong_client_secret_never_degrades_to_node_identity() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Same rule for introspection.
     let introspect = |auth: Option<String>| {
         let mut b = tailnet_req("POST", "/introspect")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");

@@ -5,21 +5,34 @@
 # 2. docker compose up -d
 # 3. Visit https://idp.<your-tailnet>.ts.net (give yourself the allow_admin_ui grant first)
 #
-# Both containers share one network namespace, so `tailscale serve` reaches
-# tsidp on 127.0.0.1:8443 and tsidp reaches tailscaled's LocalAPI socket on a
-# shared volume. tailscaled runs in userspace mode: no /dev/net/tun, no caps.
+# The netns container holds the network namespace. The other two containers
+# join it, so each of them can restart without the loss of the other.
+# `tailscale serve` reaches tsidp on 127.0.0.2:8443 and tsidp reaches the
+# LocalAPI socket of tailscaled on a shared volume. tailscaled runs in
+# userspace mode: no /dev/net/tun, no caps.
+#
+# Do not use 127.0.0.1 for tsidp. A userspace tailscaled forwards tailnet
+# connections to 127.0.0.1, so a tailnet peer could reach tsidp directly and
+# forge X-Forwarded-For.
 
 services:
+  netns:
+    image: registry.k8s.io/pause:3.10
+    container_name: tsidp-netns
+    restart: unless-stopped
+
   tailscale:
-    image: tailscale/tailscale:v1.96.5
+    image: tailscale/tailscale:v1.106.4
     container_name: tsidp-tailscale
-    hostname: idp            # becomes idp.<tailnet>.ts.net
+    network_mode: service:netns
+    depends_on: [netns]
     environment:
+      TS_HOSTNAME: idp       # becomes idp.<tailnet>.ts.net
       TS_AUTHKEY: ${TS_AUTHKEY:-}
       TS_STATE_DIR: /var/lib/tailscale
       TS_SOCKET: /var/run/tailscale/tailscaled.sock
       TS_USERSPACE: "true"
-      TS_SERVE_CONFIG: /config/serve.json   # tsidp can also write this itself via LocalAPI
+      TS_SERVE_CONFIG: /config/serve.json
       TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
     volumes:
       - tailscale-state:/var/lib/tailscale
@@ -28,15 +41,19 @@ services:
     restart: unless-stopped
 
   tsidp:
-    image: ghcr.io/abrar-uddin/tsidp-rust:0.1.0
+    image: ghcr.io/abrar-uddin/tsidp-rust:0.2.0
     build: .
     container_name: tsidp
-    network_mode: service:tailscale
-    depends_on: [tailscale]
+    network_mode: service:netns
+    depends_on: [netns, tailscale]
     environment:
       TSIDP_STATE_DIR: /data
       TSIDP_TAILSCALE_SOCKET: /var/run/tailscale/tailscaled.sock
-      TSIDP_LISTEN: 127.0.0.1:8443
+      TSIDP_LISTEN: 127.0.0.2:8443
+      TSIDP_ADMIN_LISTEN: 127.0.0.2:9464
+      # tailscaled runs as root and tsidp does not, so LocalAPI refuses a
+      # serve-config write from tsidp. The sidecar installs serve.json.
+      TSIDP_CONFIGURE_SERVE: "0"
       TSIDP_ENABLE_STS: "1"
       TSIDP_USE_FUNNEL: "0"
       TSIDP_LOG_FORMAT: json
